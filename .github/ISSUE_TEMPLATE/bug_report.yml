@@ -1,0 +1,29 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Remove your bot token and any private paths or content from logs.**
+        Security issues: please use [private reporting](https://github.com/quoctuanck99/pocketcrew/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Run with `LOG_LEVEL=debug` if you can.
+      render: shell
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`pocketcrew --version`, `claude --version`, `node --version`, OS"
+    validations:
+      required: true

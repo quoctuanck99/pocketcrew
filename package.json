@@ -1,0 +1,72 @@
+{
+  "name": "pocketcrew",
+  "version": "0.1.0",
+  "description": "A crew of Claude Code sessions on your computer, run from Telegram: a lead agent that creates and manages Claude Code sessions for you.",
+  "license": "MIT",
+  "author": "quoctuanck99 (https://github.com/quoctuanck99)",
+  "homepage": "https://github.com/quoctuanck99/pocketcrew#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/quoctuanck99/pocketcrew.git"
+  },
+  "bugs": {
+    "url": "https://github.com/quoctuanck99/pocketcrew/issues"
+  },
+  "type": "module",
+  "bin": {
+    "pocketcrew": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    ".env.example"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "dev": "tsx watch src/cli.ts | pino-pretty",
+    "start": "node dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "check": "pnpm typecheck && pnpm lint && pnpm test",
+    "prepublishOnly": "pnpm check && pnpm build"
+  },
+  "keywords": [
+    "claude-code",
+    "claude",
+    "telegram",
+    "telegram-bot",
+    "ai-agent",
+    "orchestrator",
+    "coding-agent",
+    "remote",
+    "mcp"
+  ],
+  "dependencies": {
+    "@grammyjs/auto-retry": "^2.0.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "grammy": "^1.48.0",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^22.20.8",
+    "pino-pretty": "^13.2.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}
