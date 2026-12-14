@@ -12,7 +12,7 @@ version in web"_. A lead agent finds the projects on your machine, puts a
 reports back. You watch progress live, approve risky commands with a tap, and get the results in
 the chat.
 
-<p align="center"><img src="docs/demo.gif" width="360" alt="pocketcrew on Telegram: one message starts two Claude Code sessions in parallel; the user approves their shell commands with a tap, and the lead agent reports both results."></p>
+<p align="center"><img src="https://raw.githubusercontent.com/quoctuanck99/pocketcrew/main/docs/demo.gif" width="360" alt="pocketcrew on Telegram: one message starts two Claude Code sessions in parallel; the user approves their shell commands with a tap, and the lead agent reports both results."></p>
 
 ```
 you, on Telegram ──► pocketcrew ──► lead agent (Claude Code, only pocketcrew's tools)

@@ -4,12 +4,6 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-- The lead agent and workers reply in the language of the user's latest message, not the
-  language of the user's CLAUDE.md.
-- Demo GIF in the README.
-
 ## [0.1.0] - 2026-12-14
 
 First release.
@@ -22,3 +16,6 @@ First release.
   files in both directions.
 - `pocketcrew init` setup wizard; config from env, `./.env` or `~/.pocketcrew/config.env`.
 - Service files for launchd (macOS) and systemd (Linux).
+- Replies follow the language of the user's latest message.
+
+[0.1.0]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.0
