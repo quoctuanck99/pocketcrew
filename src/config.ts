@@ -158,6 +158,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   };
 }
 
+/**
+ * The engines a chat uses: what the user picked with /engine, if that engine is
+ * available, otherwise the config's defaults.
+ */
+export function chatEngines(
+  config: Pick<Config, "orchestratorEngine" | "workerEngine">,
+  chat: { orchestratorEngine?: Engine; workerEngine?: Engine } | undefined,
+  available: ReadonlySet<Engine>,
+): { orchestrator: Engine; worker: Engine } {
+  const pick = (chosen: Engine | undefined, fallback: Engine) =>
+    chosen && available.has(chosen) ? chosen : fallback;
+  return {
+    orchestrator: pick(chat?.orchestratorEngine, config.orchestratorEngine),
+    worker: pick(chat?.workerEngine, config.workerEngine),
+  };
+}
+
 /** Model for an engine and role, from the config (undefined = the agent's own default). */
 export function configuredModel(
   config: Config,

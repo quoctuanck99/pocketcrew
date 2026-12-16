@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 - Codex approvals (commands, edits and network access outside its sandbox) come to Telegram
   with the same Allow / Deny / Always / 10 min buttons; the permission mode maps onto Codex's
   sandbox and approval policy.
+- `/engine` on Telegram switches the lead agent and/or new sessions between Claude Code and
+  Codex (buttons, or `/engine codex|claude`, `/engine lead|sessions <engine>`), per chat,
+  without editing the config or restarting.
 - New settings: `CODEX_BIN`, `POCKETCREW_WORKER_ENGINE`, `POCKETCREW_ORCHESTRATOR_ENGINE`,
   `POCKETCREW_CODEX_WORKER_MODEL`, `POCKETCREW_CODEX_ORCHESTRATOR_MODEL`.
 - `pocketcrew init` detects Claude Code and Codex and asks which to use when both are installed;

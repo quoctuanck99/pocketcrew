@@ -12,7 +12,7 @@ import {
 } from "./agents/types.js";
 import { ClaudeTurn } from "./claude/runner.js";
 import { CodexTurn } from "./codex/turn.js";
-import { type Config, configuredModel } from "./config.js";
+import { type Config, chatEngines, configuredModel } from "./config.js";
 import type { Logger } from "./logger.js";
 import type { McpEndpoint } from "./sessions/manager.js";
 import type { ChatRecord, Store } from "./store.js";
@@ -157,6 +157,47 @@ export class Orchestrator {
     this.d.store.updateChat(chatId, freshConversation());
   }
 
+  /** The engines this chat uses (its /engine choices, else the config's defaults). */
+  engines(chatId: number): { orchestrator: Engine; worker: Engine } {
+    return chatEngines(this.d.config, this.d.store.getChat(chatId), this.d.engines);
+  }
+
+  /** Engines whose CLI was found at startup. */
+  availableEngines(): Engine[] {
+    return ENGINES.filter((e) => this.d.engines.has(e));
+  }
+
+  /**
+   * Change this chat's engines. Switching the lead agent starts a fresh
+   * conversation (history can't move between agents); sessions are kept.
+   * Returns whether the lead agent was switched.
+   */
+  setEngines(chatId: number, choice: { orchestrator?: Engine; worker?: Engine }): boolean {
+    for (const e of [choice.orchestrator, choice.worker]) {
+      if (e && !this.d.engines.has(e)) {
+        throw new Error(`${ENGINE_LABEL[e]} isn't available on this machine.`);
+      }
+    }
+    this.chat(chatId);
+    const before = this.engines(chatId);
+    this.d.store.updateChat(chatId, {
+      ...(choice.orchestrator ? { orchestratorEngine: choice.orchestrator } : {}),
+      ...(choice.worker ? { workerEngine: choice.worker } : {}),
+    });
+    const after = this.engines(chatId);
+    const switched = after.orchestrator !== before.orchestrator;
+    if (switched) {
+      this.reset(chatId);
+      this.log.info({ chatId, engine: after.orchestrator }, "orchestrator engine switched");
+      this.submitEvent(
+        chatId,
+        `The user switched you, the lead agent, to ${ENGINE_LABEL[after.orchestrator]}. The earlier conversation isn't available to you; use list_sessions to see existing sessions.`,
+        false,
+      );
+    }
+    return switched;
+  }
+
   async shutdown(): Promise<void> {
     this.closing = true;
     const running: Promise<unknown>[] = [];
@@ -222,7 +263,7 @@ export class Orchestrator {
   private async exec(chatId: number, r: ChatRuntime, prompt: string): Promise<TurnResult> {
     const chat = this.chat(chatId);
     const { config } = this.d;
-    const engine = config.orchestratorEngine;
+    const { orchestrator: engine, worker: workerEngine } = this.engines(chatId);
     let started =
       engine === "codex" ? Boolean(chat.orchestratorCodexThreadId) : chat.orchestratorStarted;
     const onActivity = (a: Activity) => {
@@ -242,11 +283,10 @@ export class Orchestrator {
         );
       }
     };
-    const engines = ENGINES.filter((e) => this.d.engines.has(e));
     const systemPrompt = orchestratorSystemPrompt(
       config.workspaceRoots,
-      engines,
-      config.workerEngine,
+      this.availableEngines(),
+      workerEngine,
     );
     const common = {
       cwd: this.cwd,

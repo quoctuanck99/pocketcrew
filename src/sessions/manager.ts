@@ -12,7 +12,7 @@ import {
 import { ALLOW_WINDOW_MS, type ApprovalBroker, alwaysRuleFor, ruleCovers } from "../approvals.js";
 import { ClaudeTurn } from "../claude/runner.js";
 import { type CodexApprovalPolicy, type CodexSandbox, CodexTurn } from "../codex/turn.js";
-import { type Config, configuredModel, type PermissionMode } from "../config.js";
+import { type Config, chatEngines, configuredModel, type PermissionMode } from "../config.js";
 import type { Logger } from "../logger.js";
 import { engineOf, type SessionRecord, type Store } from "../store.js";
 import type { Workspace } from "../workspace.js";
@@ -157,7 +157,7 @@ export class SessionManager extends EventEmitter<SessionEvents> {
     model?: string;
     permissionMode?: PermissionMode;
   }): SessionRecord {
-    const engine = input.engine ?? this.d.config.workerEngine;
+    const engine = input.engine ?? this.defaultEngine(input.chatId);
     if (!this.d.engines.has(engine)) {
       const bin = engine === "codex" ? "CODEX_BIN" : "CLAUDE_BIN";
       throw new SessionError(
@@ -186,6 +186,11 @@ export class SessionManager extends EventEmitter<SessionEvents> {
     this.d.store.putSession(rec);
     this.log.info({ session: rec.id, cwd, name: rec.name, engine }, "session created");
     return rec;
+  }
+
+  /** Engine for a chat's new sessions: its /engine choice, else the config default. */
+  defaultEngine(chatId: number): Engine {
+    return chatEngines(this.d.config, this.d.store.getChat(chatId), this.d.engines).worker;
   }
 
   get(id: string): SessionRecord | undefined {

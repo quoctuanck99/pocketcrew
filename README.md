@@ -132,6 +132,7 @@ lead agent summarizes the result (tap **Full result** for the session's own repo
 | `/close <id>`              | Close a session for good                                           |
 | `/cancel`                  | Cancel the lead agent's current reply                              |
 | `/new`                     | Start a fresh conversation with the lead agent (sessions are kept) |
+| `/engine [codex\|claude]`  | Show or switch the agent for the lead agent and new sessions       |
 
 Session ids look like `s3`; commands also accept a session's name. `/open <dir> --codex` (or
 `--claude`) picks the agent for a direct session. Photos and documents you send
@@ -144,6 +145,10 @@ Claude Code, and the lead agent itself can be either:
 
 - **Per task:** ask for it (_"use Codex to fix the flaky test in api"_). The lead agent passes
   `engine: "codex"` to `create_session`; Codex sessions show as `s3 · api-fix · Codex`.
+- **From Telegram:** `/engine` shows buttons to switch the lead agent and new sessions between
+  Claude Code and Codex; `/engine codex` switches both, `/engine lead claude` or
+  `/engine sessions codex` just one. The choice is per chat and survives restarts. Switching the
+  lead agent starts it on a fresh conversation; existing sessions keep their agent.
 - **By default:** `POCKETCREW_WORKER_ENGINE=codex` for new sessions, and
   `POCKETCREW_ORCHESTRATOR_ENGINE=codex` for the lead agent (e.g. if you only have Codex).
   `pocketcrew init` asks when both are installed.

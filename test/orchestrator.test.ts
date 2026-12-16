@@ -140,6 +140,17 @@ describe("Orchestrator on Codex", () => {
 
       orch.reset(7);
       expect(store.getChat(7)!.orchestratorCodexThreadId).toBeUndefined();
+
+      // /engine: switching the lead agent back to Claude starts it fresh, with a note.
+      expect(orch.setEngines(7, { worker: "codex" })).toBe(false);
+      expect(orch.engines(7)).toEqual({ orchestrator: "codex", worker: "codex" });
+      expect(orch.setEngines(7, { orchestrator: "claude" })).toBe(true);
+      expect(store.getChat(7)!.orchestratorEngine).toBe("claude");
+      orch.submitUser(7, "hi there");
+      await waitFor(() => replies.length === 3);
+      expect(replies[2]).toContain("switched you, the lead agent, to Claude Code");
+      expect(replies[2]).toContain("[User message]\nhi there");
+      expect(() => orch.setEngines(7, { orchestrator: "gemini" as never })).toThrow();
     } finally {
       await orch.shutdown();
       t.cleanup();

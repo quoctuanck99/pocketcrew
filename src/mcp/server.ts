@@ -27,8 +27,6 @@ export interface PocketcrewMcpDeps {
   workspace: Workspace;
   /** Engines workers can run on (found at startup). */
   engines: ReadonlySet<Engine>;
-  /** Engine for new sessions when the orchestrator doesn't pick one. */
-  defaultEngine: Engine;
   files: FileSender;
   /** Extra directories send_file may read from (data dir, temp dir). */
   extraFileRoots: string[];
@@ -198,7 +196,8 @@ export class PocketcrewMcpServer {
   // ------------------------------------------------------------------ orchestrator
 
   private registerOrchestratorTools(server: McpServer, chatId: number): void {
-    const { manager, workspace, engines, defaultEngine } = this.d;
+    const { manager, workspace, engines } = this.d;
+    const defaultEngine = manager.defaultEngine(chatId);
     const engineList = ENGINES.filter((e) => engines.has(e));
     const own = (id: string): SessionRecord => {
       const s = manager.find(chatId, id);

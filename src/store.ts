@@ -40,6 +40,10 @@ export interface ChatRecord {
   orchestratorStarted: boolean;
   /** Codex thread of this chat's orchestrator, when it runs on Codex. */
   orchestratorCodexThreadId?: string;
+  /** Engine the user picked for this chat's lead agent (/engine); default from config. */
+  orchestratorEngine?: Engine;
+  /** Engine the user picked for this chat's new sessions (/engine); default from config. */
+  workerEngine?: Engine;
   /** When set, plain messages go straight to this worker session. */
   attachedSessionId?: string;
 }

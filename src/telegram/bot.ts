@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { Bot, type Context, GrammyError, HttpError, InlineKeyboard } from "grammy";
-import { ENGINE_LABEL, type Engine, type TurnResult } from "../agents/types.js";
+import { ENGINE_LABEL, ENGINES, type Engine, type TurnResult } from "../agents/types.js";
 import type { ApprovalBroker, ApprovalOutcome, ApprovalRequest, ApprovalUi } from "../approvals.js";
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -43,6 +43,11 @@ Just write what you want done. The orchestrator plans it and runs coding-agent s
 /cancel — cancel the orchestrator's current reply
 /new — start a fresh orchestrator conversation
 /status — what's running
+
+<b>Agents</b>
+/engine — show or switch Claude Code / Codex (buttons)
+/engine codex|claude — switch the lead agent and new sessions
+/engine lead|sessions codex|claude — switch just one
 
 Tool permissions that need your OK show up here with buttons.`;
 
@@ -97,6 +102,7 @@ export class TelegramApp {
         { command: "close", description: "Close a session: /close <id>" },
         { command: "cancel", description: "Cancel the orchestrator's reply" },
         { command: "new", description: "Fresh orchestrator conversation" },
+        { command: "engine", description: "Switch Claude Code / Codex: /engine [codex|claude]" },
         { command: "help", description: "Help" },
       ])
       .catch((err) => this.log.warn({ err }, "setMyCommands failed"));
@@ -265,9 +271,11 @@ export class TelegramApp {
     bot.command("close", (ctx) => this.cmdClose(ctx, ctx.match));
     bot.command("cancel", (ctx) => this.cmdCancel(ctx));
     bot.command("new", (ctx) => this.cmdNew(ctx));
+    bot.command("engine", (ctx) => this.cmdEngine(ctx, ctx.match));
 
     bot.callbackQuery(/^ap:([\w-]+):([adst])$/, (ctx) => this.cbApproval(ctx));
     bot.callbackQuery(/^(ss|sa|sr|sc):(s\d+)$/, (ctx) => this.cbSession(ctx));
+    bot.callbackQuery(/^en:([ow]):(claude|codex)$/, (ctx) => this.cbEngine(ctx));
     bot.on("callback_query:data", (ctx) => ctx.answerCallbackQuery({ text: "Expired" }));
 
     bot.on("message:text", (ctx) => {
@@ -401,12 +409,13 @@ export class TelegramApp {
     const running = sessions.filter((s) => s.status === "running");
     const queued = sessions.filter((s) => s.status === "queued");
     const attached = this.attachedSession(chatId);
+    const engines = this.d.orchestrator().engines(chatId);
     const lines = [
       `<b>pocketcrew</b> · up ${formatDuration(Date.now() - this.startedAt)}`,
-      `Orchestrator (${ENGINE_LABEL[this.d.config.orchestratorEngine]}): ${this.d.orchestrator().isBusy(chatId) ? "working" : "idle"}`,
+      `Orchestrator (${ENGINE_LABEL[engines.orchestrator]}): ${this.d.orchestrator().isBusy(chatId) ? "working" : "idle"}`,
       `Sessions: ${sessions.length} open, ${running.length} running, ${queued.length} queued (limit ${this.d.config.maxConcurrentTurns})`,
       attached ? `Attached to: ${escapeHtml(sessionTitle(attached))}` : "Mode: orchestrator",
-      `Workers: ${ENGINE_LABEL[this.d.config.workerEngine]} by default, permission mode <code>${this.d.config.workerPermissionMode}</code>`,
+      `New sessions: ${ENGINE_LABEL[engines.worker]}, permission mode <code>${this.d.config.workerPermissionMode}</code>`,
     ];
     for (const s of running) {
       const recent = this.d.manager.recentActivity(s.id).slice(-3);
@@ -556,7 +565,92 @@ export class TelegramApp {
     );
   }
 
+  private async cmdEngine(ctx: Context, args: string): Promise<void> {
+    const chatId = ctx.chat!.id;
+    const orch = this.d.orchestrator();
+    const words = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      await this.messenger.sendHtml(chatId, this.engineText(chatId), this.engineKeyboard(chatId));
+      return;
+    }
+    const [first, second] = words;
+    const target = second ? first : "both";
+    const engine = (second ?? first) as Engine;
+    const valid =
+      words.length <= 2 &&
+      (ENGINES as readonly string[]).includes(engine) &&
+      ["both", "lead", "sessions"].includes(target!);
+    if (!valid) {
+      await ctx.reply(
+        "Usage: /engine [codex|claude], or /engine lead|sessions codex|claude.\n/engine alone shows buttons.",
+      );
+      return;
+    }
+    try {
+      const switched = orch.setEngines(chatId, {
+        ...(target !== "sessions" ? { orchestrator: engine } : {}),
+        ...(target !== "lead" ? { worker: engine } : {}),
+      });
+      const note = switched
+        ? "\n\nThe lead agent starts a fresh conversation; sessions are kept."
+        : "";
+      await this.messenger.sendHtml(chatId, `✅ ${this.engineText(chatId)}${note}`);
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private engineText(chatId: number): string {
+    const e = this.d.orchestrator().engines(chatId);
+    return [
+      `<b>Lead agent:</b> ${ENGINE_LABEL[e.orchestrator]}`,
+      `<b>New sessions:</b> ${ENGINE_LABEL[e.worker]}`,
+      "<i>Existing sessions keep their agent. You can still ask the lead agent for the other one per task.</i>",
+    ].join("\n");
+  }
+
+  private engineKeyboard(chatId: number): InlineKeyboard {
+    const orch = this.d.orchestrator();
+    const current = orch.engines(chatId);
+    const kb = new InlineKeyboard();
+    for (const [role, label] of [
+      ["o", "Lead"],
+      ["w", "Sessions"],
+    ] as const) {
+      for (const engine of orch.availableEngines()) {
+        const on = (role === "o" ? current.orchestrator : current.worker) === engine;
+        kb.text(`${on ? "✅ " : ""}${label}: ${ENGINE_LABEL[engine]}`, `en:${role}:${engine}`);
+      }
+      kb.row();
+    }
+    return kb;
+  }
+
   // ------------------------------------------------------------------ callbacks
+
+  private async cbEngine(ctx: Context): Promise<void> {
+    const [, role, engine] = ctx.match as RegExpMatchArray;
+    const chatId = ctx.chat!.id;
+    try {
+      const switched = this.d
+        .orchestrator()
+        .setEngines(
+          chatId,
+          role === "o" ? { orchestrator: engine as Engine } : { worker: engine as Engine },
+        );
+      await ctx.answerCallbackQuery({
+        text: switched ? "Lead agent switched: fresh conversation" : "Saved",
+      });
+      await ctx
+        .editMessageText(this.engineText(chatId), {
+          parse_mode: "HTML",
+          reply_markup: this.engineKeyboard(chatId),
+        })
+        .catch(() => {}); // unchanged text → Telegram rejects the edit; nothing to do
+    } catch (err) {
+      await ctx.answerCallbackQuery({ text: err instanceof Error ? err.message : String(err) });
+    }
+  }
 
   private async cbApproval(ctx: Context): Promise<void> {
     const [, id, a] = ctx.match as RegExpMatchArray;

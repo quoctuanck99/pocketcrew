@@ -140,7 +140,6 @@ export async function startApp(
     manager,
     workspace,
     engines,
-    defaultEngine: config.workerEngine,
     files: telegram.fileSender,
     extraFileRoots: [config.dataDir],
     configDir: path.join(config.dataDir, "mcp"),

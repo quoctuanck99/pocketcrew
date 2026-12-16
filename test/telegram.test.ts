@@ -79,6 +79,9 @@ describe("TelegramApp", () => {
       cancel: vi.fn(() => false),
       reset: vi.fn(),
       isBusy: vi.fn(() => false),
+      engines: vi.fn(() => ({ orchestrator: "claude", worker: "codex" })),
+      availableEngines: vi.fn(() => ["claude", "codex"]),
+      setEngines: vi.fn(() => true),
       chat: vi.fn(
         (chatId: number) =>
           store.getChat(chatId) ??
@@ -175,6 +178,28 @@ describe("TelegramApp", () => {
     await app.bot.handleUpdate(textUpdate("hello codex"));
     await waitFor(() => sent().some((s) => s.includes("echo: hello codex")));
     await waitFor(() => mgr.get("s1")!.codexThreadId);
+  });
+
+  it("/engine shows the chat's engines with buttons and switches them", async () => {
+    await app.bot.handleUpdate(textUpdate("/engine"));
+    const last = calls.filter((c) => c.method === "sendMessage").at(-1)!;
+    expect(String(last.payload.text)).toContain("Lead agent:</b> Claude Code");
+    expect(String(last.payload.text)).toContain("New sessions:</b> Codex");
+    expect(JSON.stringify(last.payload.reply_markup)).toContain("en:o:codex");
+
+    await app.bot.handleUpdate(textUpdate("/engine codex"));
+    expect(orch.setEngines).toHaveBeenLastCalledWith(1, { orchestrator: "codex", worker: "codex" });
+    expect(sent().at(-1)).toContain("fresh conversation");
+
+    await app.bot.handleUpdate(textUpdate("/engine sessions claude"));
+    expect(orch.setEngines).toHaveBeenLastCalledWith(1, { worker: "claude" });
+
+    await app.bot.handleUpdate(callbackUpdate("en:o:claude"));
+    expect(orch.setEngines).toHaveBeenLastCalledWith(1, { orchestrator: "claude" });
+
+    await app.bot.handleUpdate(textUpdate("/engine gemini"));
+    expect(sent().at(-1)).toMatch(/^Usage: \/engine/);
+    expect(orch.setEngines).toHaveBeenCalledTimes(3);
   });
 
   it("rejects /open outside the workspace", async () => {
