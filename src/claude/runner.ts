@@ -1,8 +1,10 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { lastLines, signalGroup, trackGroup, untrackGroup } from "../agents/process.js";
+import type { Activity, AgentTurn, TurnResult, TurnSubtype } from "../agents/types.js";
 import type { PermissionMode } from "../config.js";
 import type { Logger } from "../logger.js";
-import { type Activity, parseLine, type ResultMessage, toActivities } from "./events.js";
+import { parseLine, type ResultMessage, toActivities } from "./events.js";
 
 export interface ClaudeTurnOptions {
   bin: string;
@@ -33,50 +35,10 @@ export interface ClaudeTurnOptions {
   onActivity?: (a: Activity) => void;
 }
 
-export type TurnSubtype =
-  | "success"
-  | "error_max_turns"
-  | "error_during_execution"
-  | "error_max_budget_usd"
-  | "aborted"
-  | "timeout"
-  | "crashed"
-  | (string & {});
-
-export interface TurnResult {
-  ok: boolean;
-  subtype: TurnSubtype;
-  /** Final assistant message on success, otherwise a human-readable error. */
-  text: string;
-  sessionId: string;
-  costUsd: number;
-  durationMs: number;
-  numTurns: number;
-  stderrTail: string;
-  /** Whether Claude Code got as far as initializing the conversation. */
-  initialized: boolean;
-}
-
 const STDERR_TAIL_BYTES = 4000;
 const KILL_GRACE_MS = 5000;
 /** After the process exits, how long to wait for its stdio to drain before giving up. */
 const DRAIN_GRACE_MS = 2000;
-
-/** Process groups of running turns, so they can be killed even on a hard exit. */
-const liveGroups = new Set<number>();
-let exitHookInstalled = false;
-
-/** Kill every running Claude Code process group right now (synchronous; for exit paths). */
-export function killAllTurnsSync(): void {
-  for (const pid of liveGroups) {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
-  liveGroups.clear();
-}
 
 export function buildArgs(o: ClaudeTurnOptions): string[] {
   const args = ["-p", "--output-format", "stream-json", "--verbose"];
@@ -100,7 +62,7 @@ export function buildArgs(o: ClaudeTurnOptions): string[] {
  * streaming JSON events on stdout. Each turn is its own process, so a crash or
  * hang is isolated and conversation state lives in Claude Code's own transcripts.
  */
-export class ClaudeTurn {
+export class ClaudeTurn implements AgentTurn {
   readonly done: Promise<TurnResult>;
   private child: ChildProcess | undefined;
   private abortReason: "aborted" | "timeout" | undefined;
@@ -108,10 +70,6 @@ export class ClaudeTurn {
   private settled = false;
 
   constructor(private readonly o: ClaudeTurnOptions) {
-    if (!exitHookInstalled) {
-      exitHookInstalled = true;
-      process.once("exit", killAllTurnsSync);
-    }
     this.done = this.run();
   }
 
@@ -124,19 +82,8 @@ export class ClaudeTurn {
     this.killTimer.unref();
   }
 
-  /** Signal the whole process group: Claude Code spawns shells and subprocesses. */
   private signal(sig: NodeJS.Signals): void {
-    const pid = this.child?.pid;
-    if (!pid) return;
-    try {
-      process.kill(-pid, sig);
-    } catch {
-      try {
-        this.child?.kill(sig);
-      } catch {
-        // already gone
-      }
-    }
+    signalGroup(this.child, sig);
   }
 
   private run(): Promise<TurnResult> {
@@ -163,7 +110,7 @@ export class ClaudeTurn {
         return;
       }
       this.child = child;
-      if (child.pid) liveGroups.add(child.pid);
+      trackGroup(child);
       log.debug({ pid: child.pid, cwd: o.cwd, resume: o.resume }, "claude turn started");
 
       const timeout = setTimeout(() => this.abort("timeout"), o.timeoutMs);
@@ -205,7 +152,7 @@ export class ClaudeTurn {
         clearTimeout(timeout);
         if (drainTimer) clearTimeout(drainTimer);
         if (this.killTimer) clearTimeout(this.killTimer);
-        if (child.pid) liveGroups.delete(child.pid);
+        untrackGroup(child);
         rl.close();
         log.debug({ code, signal, hasResult: Boolean(result) }, "claude turn exited");
 
@@ -251,15 +198,14 @@ export class ClaudeTurn {
         }
         const reason = signal ? `killed by ${signal}` : `exit code ${code}`;
         const detail = lastLines(stderrTail, 8) || "no output";
-        resolve(
-          this.failure(
-            "crashed",
-            `Claude Code exited without a result (${reason}):\n${detail}`,
-            started,
-            stderrTail,
-            initialized,
-          ),
+        const crash = this.failure(
+          "crashed",
+          `Claude Code exited without a result (${reason}):\n${detail}`,
+          started,
+          stderrTail,
+          initialized,
         );
+        resolve({ ...crash, missingConversation: isMissingClaudeConversation(crash) });
       };
 
       child.on("error", (err) => finish(null, null, err));
@@ -303,15 +249,11 @@ function describeFailure(r: ResultMessage, stderrTail: string): string {
   return tail ? `${parts.join(" ")}:\n${tail}` : parts.join(" ");
 }
 
-function lastLines(s: string, n: number): string {
-  return s.trim().split("\n").slice(-n).join("\n");
-}
-
 /**
  * True when `--resume` failed because the transcript is gone (Claude Code exits
  * before initializing with "No conversation found with session ID: …").
  */
-export function isMissingConversation(r: TurnResult): boolean {
+function isMissingClaudeConversation(r: TurnResult): boolean {
   return (
     r.subtype === "crashed" &&
     !r.initialized &&

@@ -1,9 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { ClaudeTurn, isMissingConversation, type TurnResult } from "./claude/runner.js";
-import type { Config } from "./config.js";
+import {
+  type Activity,
+  type AgentTurn,
+  ENGINE_LABEL,
+  ENGINES,
+  type Engine,
+  isMissingConversation,
+  type TurnResult,
+} from "./agents/types.js";
+import { ClaudeTurn } from "./claude/runner.js";
+import { CodexTurn } from "./codex/turn.js";
+import { type Config, configuredModel } from "./config.js";
 import type { Logger } from "./logger.js";
+import type { McpEndpoint } from "./sessions/manager.js";
 import type { ChatRecord, Store } from "./store.js";
 
 export interface OrchestratorUi {
@@ -18,8 +29,12 @@ export interface OrchestratorDeps {
   store: Store;
   logger: Logger;
   childEnv: NodeJS.ProcessEnv;
-  /** --mcp-config (file path or JSON) for this chat's orchestrator. */
+  /** --mcp-config (file path or JSON) for this chat's orchestrator on Claude Code. */
   mcp: (chatId: number) => string;
+  /** pocketcrew's MCP endpoint for this chat's orchestrator on Codex. */
+  mcpEndpoint: (chatId: number) => McpEndpoint;
+  /** Engines workers can run on (found at startup). */
+  engines: ReadonlySet<Engine>;
   ui: OrchestratorUi;
 }
 
@@ -29,15 +44,24 @@ interface ChatRuntime {
   queue: Input[];
   /** Context to include with the next turn without triggering one by itself. */
   notes: string[];
-  current?: ClaudeTurn;
+  current?: AgentTurn;
   running: boolean;
 }
 
 /** Replying with exactly this suppresses the message (used for routine events). */
 export const SILENT = "[silent]";
 
-export function orchestratorSystemPrompt(workspaceRoots: readonly string[]): string {
-  return `You are pocketcrew, a personal assistant the user talks to over Telegram. You run on the user's own computer and get real work done by creating and managing Claude Code sessions ("workers") through your pocketcrew tools.
+export function orchestratorSystemPrompt(
+  workspaceRoots: readonly string[],
+  engines: readonly Engine[] = ["claude"],
+  defaultEngine: Engine = "claude",
+): string {
+  const agents = engines.map((e) => ENGINE_LABEL[e]).join(" or ");
+  const choice =
+    engines.length > 1
+      ? `\n- Workers run on ${ENGINE_LABEL[defaultEngine]} unless you pass create_session another engine (${engines.map((e) => `'${e}' = ${ENGINE_LABEL[e]}`).join(", ")}). Pick another only when the user asks for it; when they do, say which agent a session runs on.`
+      : "";
+  return `You are pocketcrew, a personal assistant the user talks to over Telegram. You run on the user's own computer and get real work done by creating and managing ${agents} sessions ("workers") through your pocketcrew tools.
 
 # How you work
 - You do not touch files or run commands yourself. Every real task (coding, research in a repo, running scripts, writing files, investigating the machine) goes to a worker session.
@@ -51,7 +75,7 @@ ${workspaceRoots.map((r) => `  - ${r}`).join("\n")}
 - Reuse an existing session for follow-ups in the same project or on the same topic: it keeps its full history. Check list_sessions first.
 - Create separate sessions for independent tasks so they run in parallel; give them short descriptive names.
 - Use get_session to check on progress, stop_session to interrupt, close_session when a session's work is done for good.
-- Answer simple questions yourself (general knowledge, planning, conversation); don't spin up a worker for those.
+- Answer simple questions yourself (general knowledge, planning, conversation); don't spin up a worker for those.${choice}
 
 # Talking to the user
 - Reply in the language of the user's most recent chat message, even when worker reports, events or other instructions use another language. Be brief. This is a chat on a phone: short paragraphs, plain Markdown (bold, inline code, code blocks, lists). No tables, no headings beyond bold text.
@@ -63,8 +87,8 @@ ${workspaceRoots.map((r) => `  - ${r}`).join("\n")}
 }
 
 /**
- * The per-chat orchestrator: a Claude Code conversation with no built-in tools,
- * only pocketcrew's session-management MCP tools. Inputs (user messages and
+ * The per-chat orchestrator: a Claude Code (or Codex) conversation with no
+ * built-in tools, only pocketcrew's session-management MCP tools. Inputs (user messages and
  * session events) are serialized per chat; inputs that arrive while a turn is
  * running are batched into the next turn.
  */
@@ -130,10 +154,7 @@ export class Orchestrator {
     this.cancel(chatId);
     this.rt(chatId).notes = [];
     this.chat(chatId);
-    this.d.store.updateChat(chatId, {
-      orchestratorSessionId: randomUUID(),
-      orchestratorStarted: false,
-    });
+    this.d.store.updateChat(chatId, freshConversation());
   }
 
   async shutdown(): Promise<void> {
@@ -181,10 +202,7 @@ export class Orchestrator {
     let result = await this.exec(chatId, r, prompt);
     if (isMissingConversation(result)) {
       this.log.warn({ chatId }, "orchestrator conversation missing; starting a new one");
-      this.d.store.updateChat(chatId, {
-        orchestratorSessionId: randomUUID(),
-        orchestratorStarted: false,
-      });
+      this.d.store.updateChat(chatId, freshConversation());
       result = await this.exec(chatId, r, prompt);
     }
 
@@ -204,36 +222,68 @@ export class Orchestrator {
   private async exec(chatId: number, r: ChatRuntime, prompt: string): Promise<TurnResult> {
     const chat = this.chat(chatId);
     const { config } = this.d;
-    let started = chat.orchestratorStarted;
-    const turn = new ClaudeTurn({
-      bin: config.claudeBin,
+    const engine = config.orchestratorEngine;
+    let started =
+      engine === "codex" ? Boolean(chat.orchestratorCodexThreadId) : chat.orchestratorStarted;
+    const onActivity = (a: Activity) => {
+      // Ignore a late init from a turn whose conversation was replaced by /new.
+      const current = this.d.store.getChat(chatId);
+      if (
+        a.kind === "init" &&
+        !started &&
+        current?.orchestratorSessionId === chat.orchestratorSessionId
+      ) {
+        started = true;
+        this.d.store.updateChat(
+          chatId,
+          engine === "codex"
+            ? { orchestratorCodexThreadId: a.sessionId }
+            : { orchestratorStarted: true },
+        );
+      }
+    };
+    const engines = ENGINES.filter((e) => this.d.engines.has(e));
+    const systemPrompt = orchestratorSystemPrompt(
+      config.workspaceRoots,
+      engines,
+      config.workerEngine,
+    );
+    const common = {
       cwd: this.cwd,
       prompt,
-      sessionId: chat.orchestratorSessionId,
-      resume: chat.orchestratorStarted,
-      model: config.orchestratorModel,
-      permissionMode: "default",
-      mcpConfig: this.d.mcp(chatId),
-      strictMcpConfig: true,
-      tools: "",
-      allowedTools: ["mcp__pocketcrew"],
-      systemPrompt: orchestratorSystemPrompt(config.workspaceRoots),
+      model: configuredModel(config, engine, "orchestrator"),
       timeoutMs: 15 * 60_000,
       env: this.d.childEnv,
       logger: this.log.child({ chatId }),
-      onActivity: (a) => {
-        // Ignore a late init from a turn whose conversation was replaced by /new.
-        const current = this.d.store.getChat(chatId);
-        if (
-          a.kind === "init" &&
-          !started &&
-          current?.orchestratorSessionId === chat.orchestratorSessionId
-        ) {
-          started = true;
-          this.d.store.updateChat(chatId, { orchestratorStarted: true });
-        }
-      },
-    });
+      onActivity,
+    };
+    let turn: AgentTurn;
+    if (engine === "codex") {
+      const ep = this.d.mcpEndpoint(chatId);
+      turn = new CodexTurn({
+        ...common,
+        bin: config.codexBin,
+        threadId: chat.orchestratorCodexThreadId,
+        sandbox: "read-only",
+        approvalPolicy: "never",
+        lockdown: true,
+        developerInstructions: systemPrompt,
+        mcp: { url: ep.url, token: ep.token },
+      });
+    } else {
+      turn = new ClaudeTurn({
+        ...common,
+        bin: config.claudeBin,
+        sessionId: chat.orchestratorSessionId,
+        resume: chat.orchestratorStarted,
+        permissionMode: "default",
+        mcpConfig: this.d.mcp(chatId),
+        strictMcpConfig: true,
+        tools: "",
+        allowedTools: ["mcp__pocketcrew"],
+        systemPrompt,
+      });
+    }
     r.current = turn;
     try {
       return await turn.done;
@@ -249,6 +299,15 @@ export class Orchestrator {
       this.log.error({ err, chatId }, "failed to deliver orchestrator reply");
     }
   }
+}
+
+/** Chat fields that start the orchestrator on a new conversation, whatever its engine. */
+function freshConversation(): Partial<ChatRecord> {
+  return {
+    orchestratorSessionId: randomUUID(),
+    orchestratorStarted: false,
+    orchestratorCodexThreadId: undefined,
+  };
 }
 
 export function composePrompt(notes: string[], batch: Input[]): string {

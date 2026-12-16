@@ -42,14 +42,18 @@ describe("PocketcrewMcpServer", () => {
       workspace,
       logger: silentLogger,
       childEnv: process.env,
+      approvals,
+      engines: new Set(["claude", "codex"] as const),
       workerMcp: (id) => server.configFile("worker", id),
+      workerMcpEndpoint: (id) => server.endpoint("worker", id),
       sharedDirs: () => [],
     });
     server = new PocketcrewMcpServer({
       logger: silentLogger,
       manager: mgr,
       workspace,
-      approvals,
+      engines: new Set(["claude"] as const),
+      defaultEngine: "claude",
       files: { sendFile: async (chatId, file) => void sent.push({ chatId, file }) },
       extraFileRoots: [config.dataDir],
       configDir: path.join(config.dataDir, "mcp"),
@@ -119,6 +123,12 @@ describe("PocketcrewMcpServer", () => {
       "approve",
       "send_file",
     ]);
+  });
+
+  it("doesn't let Codex workers raise permission prompts themselves", async () => {
+    const s = mgr.create({ chatId: 1, name: "cx", cwd: "proj", engine: "codex" });
+    const worker = await connect("worker", s.id);
+    expect((await worker.listTools()).tools.map((x) => x.name)).toEqual(["send_file"]);
   });
 
   it("lets the orchestrator create and inspect sessions", async () => {

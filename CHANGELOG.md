@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- **Codex support.** Worker sessions can run on OpenAI's Codex CLI (`codex app-server`) as well
+  as Claude Code: ask the lead agent for Codex, use `/open <dir> --codex`, or make it the default
+  with `POCKETCREW_WORKER_ENGINE=codex`. The lead agent itself can run on Codex too
+  (`POCKETCREW_ORCHESTRATOR_ENGINE=codex`), locked down to pocketcrew's tools.
+- Codex approvals (commands, edits and network access outside its sandbox) come to Telegram
+  with the same Allow / Deny / Always / 10 min buttons; the permission mode maps onto Codex's
+  sandbox and approval policy.
+- New settings: `CODEX_BIN`, `POCKETCREW_WORKER_ENGINE`, `POCKETCREW_ORCHESTRATOR_ENGINE`,
+  `POCKETCREW_CODEX_WORKER_MODEL`, `POCKETCREW_CODEX_ORCHESTRATOR_MODEL`.
+- `pocketcrew init` detects Claude Code and Codex and asks which to use when both are installed;
+  Claude Code is no longer required if you only use Codex.
+
 ## [0.1.2] - 2026-12-16
 
 - `pocketcrew service install` on Linux passes your shell's `LD_LIBRARY_PATH` to the service,

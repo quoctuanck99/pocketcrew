@@ -1,7 +1,8 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { TurnResult } from "../src/claude/runner.js";
+import type { TurnResult } from "../src/agents/types.js";
+import { ApprovalBroker } from "../src/approvals.js";
 import { SessionManager, type TurnOrigin } from "../src/sessions/manager.js";
 import { Store } from "../src/store.js";
 import { Workspace, WorkspaceError } from "../src/workspace.js";
@@ -27,7 +28,10 @@ describe("SessionManager", () => {
       workspace: new Workspace(config.workspaceRoots),
       logger: silentLogger,
       childEnv: process.env,
+      approvals: new ApprovalBroker(1000, silentLogger),
+      engines: new Set(["claude", "codex"] as const),
       workerMcp: () => '{"mcpServers":{}}',
+      workerMcpEndpoint: () => ({ url: "http://127.0.0.1:9/mcp", token: "t", headers: {} }),
       sharedDirs: () => [],
     });
     ends = [];

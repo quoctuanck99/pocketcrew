@@ -60,16 +60,19 @@ describe("TelegramApp", () => {
     mkdirSync(path.join(root, "proj"), { recursive: true });
     const config = testConfig({ dataDir: path.join(t.dir, "data"), workspaceRoots: [root] });
     store = new Store(config.dataDir);
+    approvals = new ApprovalBroker(10_000, silentLogger);
     mgr = new SessionManager({
       config,
       store,
       workspace: new Workspace(config.workspaceRoots),
       logger: silentLogger,
       childEnv: process.env,
+      approvals,
+      engines: new Set(["claude", "codex"] as const),
       workerMcp: () => '{"mcpServers":{}}',
+      workerMcpEndpoint: () => ({ url: "http://127.0.0.1:9/mcp", token: "t", headers: {} }),
       sharedDirs: () => [],
     });
-    approvals = new ApprovalBroker(10_000, silentLogger);
     orch = {
       submitUser: vi.fn(),
       submitEvent: vi.fn(),
@@ -163,6 +166,15 @@ describe("TelegramApp", () => {
     await app.bot.handleUpdate(textUpdate("/open proj api"));
     await app.bot.handleUpdate(textUpdate("important"));
     await waitFor(() => sent().some((s) => s.includes("echo: important")));
+  });
+
+  it("/open --codex runs the session on Codex", async () => {
+    await app.bot.handleUpdate(textUpdate("/open proj api --codex"));
+    expect(sent().at(-1)).toMatch(/attached to <b>s1 · api · Codex<\/b>/i);
+    expect(mgr.get("s1")!.engine).toBe("codex");
+    await app.bot.handleUpdate(textUpdate("hello codex"));
+    await waitFor(() => sent().some((s) => s.includes("echo: hello codex")));
+    await waitFor(() => mgr.get("s1")!.codexThreadId);
   });
 
   it("rejects /open outside the workspace", async () => {

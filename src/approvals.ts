@@ -41,6 +41,18 @@ export function alwaysRuleFor(toolName: string, input: Record<string, unknown>):
       return `Bash(${cmd})`;
     }
   }
+  // Codex asks for network access per host.
+  if (toolName === "Network" && typeof input.host === "string" && /^[\w.:-]+$/.test(input.host)) {
+    return `Network(${input.host})`;
+  }
+  // Codex edits outside its sandbox: always allow those exact files only.
+  if (toolName === "FileChange" && typeof input.file_path === "string") {
+    return `FileChange(${input.file_path})`;
+  }
+  // Codex asks for extra sandbox permissions: always allow exactly the same request only.
+  if (toolName === "Permissions") {
+    return `Permissions(${JSON.stringify(input.permissions ?? null)})`;
+  }
   return toolName;
 }
 

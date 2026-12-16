@@ -8,10 +8,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { ALLOW_WINDOW_MS, type ApprovalBroker, alwaysRuleFor, ruleCovers } from "../approvals.js";
+import { ENGINE_LABEL, ENGINES, type Engine } from "../agents/types.js";
 import type { Logger } from "../logger.js";
 import type { McpEndpoint, SessionManager } from "../sessions/manager.js";
-import type { SessionRecord } from "../store.js";
+import { engineOf, type SessionRecord } from "../store.js";
 import { VERSION } from "../version.js";
 import type { Workspace } from "../workspace.js";
 
@@ -25,7 +25,10 @@ export interface PocketcrewMcpDeps {
   logger: Logger;
   manager: SessionManager;
   workspace: Workspace;
-  approvals: ApprovalBroker;
+  /** Engines workers can run on (found at startup). */
+  engines: ReadonlySet<Engine>;
+  /** Engine for new sessions when the orchestrator doesn't pick one. */
+  defaultEngine: Engine;
   files: FileSender;
   /** Extra directories send_file may read from (data dir, temp dir). */
   extraFileRoots: string[];
@@ -56,6 +59,7 @@ function sessionSummary(s: SessionRecord, queueLength: number) {
     id: s.id,
     name: s.name,
     cwd: s.cwd,
+    engine: engineOf(s),
     status: s.status,
     queued_messages: queueLength,
     turns: s.turns,
@@ -67,7 +71,7 @@ function sessionSummary(s: SessionRecord, queueLength: number) {
 }
 
 /**
- * Local MCP server (Streamable HTTP, stateless) through which the Claude Code
+ * Local MCP server (Streamable HTTP, stateless) through which the agent
  * processes talk back to pocketcrew:
  *   /mcp/orchestrator/<chatId>  → session-management tools for the orchestrator
  *   /mcp/worker/<sessionId>     → permission prompts + send_file for workers
@@ -107,9 +111,11 @@ export class PocketcrewMcpServer {
 
   endpoint(role: Role, contextId: string | number): McpEndpoint {
     const id = String(contextId);
+    const token = this.tokenFor(role, id);
     return {
       url: `http://127.0.0.1:${this.port}/mcp/${role}/${encodeURIComponent(id)}`,
-      headers: { Authorization: `Bearer ${this.tokenFor(role, id)}` },
+      token,
+      headers: { Authorization: `Bearer ${token}` },
     };
   }
 
@@ -122,7 +128,9 @@ export class PocketcrewMcpServer {
     mkdirSync(this.d.configDir, { recursive: true, mode: 0o700 });
     const safe = String(contextId).replace(/[^\w-]/g, "_");
     const file = path.join(this.d.configDir, `${role}-${safe}.json`);
-    const config = { mcpServers: { pocketcrew: { type: "http", ...ep } } };
+    const config = {
+      mcpServers: { pocketcrew: { type: "http", url: ep.url, headers: ep.headers } },
+    };
     writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
     return file;
   }
@@ -190,7 +198,8 @@ export class PocketcrewMcpServer {
   // ------------------------------------------------------------------ orchestrator
 
   private registerOrchestratorTools(server: McpServer, chatId: number): void {
-    const { manager, workspace } = this.d;
+    const { manager, workspace, engines, defaultEngine } = this.d;
+    const engineList = ENGINES.filter((e) => engines.has(e));
     const own = (id: string): SessionRecord => {
       const s = manager.find(chatId, id);
       if (!s) throw new Error(`No open session "${id}". Call list_sessions to see what exists.`);
@@ -222,7 +231,7 @@ export class PocketcrewMcpServer {
       "list_sessions",
       {
         description:
-          "List this chat's open Claude Code worker sessions with their status (idle, queued, running) and a preview of their last result.",
+          "List this chat's open worker sessions with their status (idle, queued, running) and a preview of their last result.",
         inputSchema: {},
       },
       guard(() =>
@@ -234,7 +243,7 @@ export class PocketcrewMcpServer {
       "create_session",
       {
         description:
-          "Create a new Claude Code worker session in a project directory and start it on a task. Returns immediately; the session works in the background and you are notified with its result when it finishes.",
+          "Create a new worker session (a coding agent) in a project directory and start it on a task. Returns immediately; the session works in the background and you are notified with its result when it finishes.",
         inputSchema: {
           name: z.string().min(1).max(60).describe("Short label, e.g. 'api-auth-fix'"),
           cwd: z
@@ -251,15 +260,38 @@ export class PocketcrewMcpServer {
             .boolean()
             .optional()
             .describe("Create the directory if it does not exist (for new projects)"),
-          model: z.string().optional().describe("Optional model override, e.g. 'sonnet'"),
+          ...(engineList.length > 1
+            ? {
+                engine: z
+                  .enum(engineList as [Engine, ...Engine[]])
+                  .optional()
+                  .describe(
+                    `Coding agent to run the session on: ${engineList.map((e) => `'${e}' (${ENGINE_LABEL[e]})`).join(", ")}. Default '${defaultEngine}'. Use another only when the user asks for it.`,
+                  ),
+              }
+            : {}),
+          model: z
+            .string()
+            .optional()
+            .describe(
+              "Optional model override for the session's agent, e.g. 'sonnet' for Claude Code. Leave empty unless the user asks.",
+            ),
         },
       },
-      guard(({ name, cwd, task, create_dir, model }) => {
-        const s = manager.create({ chatId, name, cwd, createDir: create_dir, model });
+      guard(({ name, cwd, task, create_dir, model, engine }) => {
+        const s = manager.create({
+          chatId,
+          name,
+          cwd,
+          createDir: create_dir,
+          engine: engine as Engine | undefined,
+          model,
+        });
         const position = manager.send(s.id, task, "orchestrator");
         return ok({
           session_id: s.id,
           cwd: s.cwd,
+          engine: engineOf(s),
           status: position === 0 ? "started" : `queued (position ${position})`,
         });
       }),
@@ -336,7 +368,12 @@ export class PocketcrewMcpServer {
   // ------------------------------------------------------------------ worker
 
   private registerWorkerTools(server: McpServer, sessionId: string): void {
-    const { manager, approvals } = this.d;
+    const { manager } = this.d;
+    const session = manager.get(sessionId);
+    if (session) this.registerSendFile(server, session.chatId);
+    // Only Claude Code calls `approve` (as its --permission-prompt-tool). Codex
+    // asks through its own protocol, and must not be able to raise prompts itself.
+    if (!session || engineOf(session) !== "claude") return;
 
     // Wire format of Claude Code's --permission-prompt-tool: input {tool_name, input},
     // output a JSON text {behavior:"allow", updatedInput} | {behavior:"deny", message}.
@@ -351,48 +388,12 @@ export class PocketcrewMcpServer {
         },
       },
       async ({ tool_name, input }) => {
-        const allow = ok({ behavior: "allow", updatedInput: input });
-        const deny = (message: string) => ok({ behavior: "deny", message });
-        const s = manager.get(sessionId);
-        if (!s || s.status === "closed") return deny("The session was closed.");
-        if (s.permissionMode === "bypassPermissions") return allow;
-        if (ruleCovers(s.alwaysAllowedTools, tool_name, input)) return allow;
-        if (manager.isAllowAll(s.id)) return allow;
-
-        const outcome = await approvals.request({
-          chatId: s.chatId,
-          sessionId: s.id,
-          sessionName: s.name,
-          toolName: tool_name,
-          input,
-        });
-        switch (outcome) {
-          case "allow":
-            return allow;
-          case "always": {
-            manager.allowToolForSession(s.id, alwaysRuleFor(tool_name, input));
-            return allow;
-          }
-          case "window": {
-            manager.allowAllFor(s.id, ALLOW_WINDOW_MS);
-            // Parallel requests from the same session are covered too.
-            approvals.settleSession(s.id, "window");
-            return allow;
-          }
-          case "deny":
-            return deny("The user denied this action. Do not retry it; adapt or ask the user.");
-          case "timeout":
-            return deny(
-              "The user did not answer the permission request in time; treat it as denied.",
-            );
-          default:
-            return deny("The permission request was cancelled.");
-        }
+        const d = await manager.requestPermission(sessionId, tool_name, input);
+        return d.allow
+          ? ok({ behavior: "allow", updatedInput: input })
+          : ok({ behavior: "deny", message: d.message });
       },
     );
-
-    const s = manager.get(sessionId);
-    if (s) this.registerSendFile(server, s.chatId);
   }
 
   // ------------------------------------------------------------------ shared

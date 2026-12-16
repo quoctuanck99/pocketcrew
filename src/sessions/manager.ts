@@ -1,10 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import type { Activity } from "../claude/events.js";
-import { ClaudeTurn, isMissingConversation, type TurnResult } from "../claude/runner.js";
-import type { Config, PermissionMode } from "../config.js";
+import {
+  type Activity,
+  type AgentTurn,
+  ENGINE_LABEL,
+  type Engine,
+  failedTurn,
+  isMissingConversation,
+  type TurnResult,
+} from "../agents/types.js";
+import { ALLOW_WINDOW_MS, type ApprovalBroker, alwaysRuleFor, ruleCovers } from "../approvals.js";
+import { ClaudeTurn } from "../claude/runner.js";
+import { type CodexApprovalPolicy, type CodexSandbox, CodexTurn } from "../codex/turn.js";
+import { type Config, configuredModel, type PermissionMode } from "../config.js";
 import type { Logger } from "../logger.js";
-import type { SessionRecord, Store } from "../store.js";
+import { engineOf, type SessionRecord, type Store } from "../store.js";
 import type { Workspace } from "../workspace.js";
 import { Semaphore } from "./semaphore.js";
 
@@ -13,21 +23,31 @@ export type TurnOrigin = "orchestrator" | "user";
 
 export interface McpEndpoint {
   url: string;
+  token: string;
   headers: Record<string, string>;
 }
 
-function turnFailure(subtype: "aborted" | "crashed", text: string): TurnResult {
-  return {
-    ok: false,
-    subtype,
-    text,
-    sessionId: "",
-    costUsd: 0,
-    durationMs: 0,
-    numTurns: 0,
-    stderrTail: "",
-    initialized: false,
-  };
+/** The answer to a worker's permission request. */
+export type PermissionDecision = { allow: true } | { allow: false; message: string };
+
+/** How a pocketcrew permission mode translates to Codex's sandbox and approval policy. */
+export function codexPolicy(mode: PermissionMode): {
+  sandbox: CodexSandbox;
+  approvalPolicy: CodexApprovalPolicy;
+  autoReview?: boolean;
+} {
+  switch (mode) {
+    case "default":
+      return { sandbox: "workspace-write", approvalPolicy: "untrusted" };
+    case "auto":
+      return { sandbox: "workspace-write", approvalPolicy: "on-request", autoReview: true };
+    case "plan":
+      return { sandbox: "read-only", approvalPolicy: "on-request" };
+    case "bypassPermissions":
+      return { sandbox: "danger-full-access", approvalPolicy: "never" };
+    default:
+      return { sandbox: "workspace-write", approvalPolicy: "on-request" };
+  }
 }
 
 export interface SessionManagerDeps {
@@ -35,10 +55,16 @@ export interface SessionManagerDeps {
   store: Store;
   workspace: Workspace;
   logger: Logger;
-  /** Environment for spawned Claude Code processes (secrets already stripped). */
+  /** Environment for spawned agent processes (secrets already stripped). */
   childEnv: NodeJS.ProcessEnv;
-  /** --mcp-config (file path or JSON) a worker uses to reach pocketcrew (approvals, send_file). */
+  /** Brokers permission prompts to the user. */
+  approvals: ApprovalBroker;
+  /** Engines whose CLI was found at startup. */
+  engines: ReadonlySet<Engine>;
+  /** --mcp-config (file path or JSON) a Claude Code worker uses to reach pocketcrew. */
   workerMcp: (sessionId: string) => string;
+  /** pocketcrew's MCP endpoint for a Codex worker (send_file). */
+  workerMcpEndpoint: (sessionId: string) => McpEndpoint;
   /** Extra directories a worker may access besides its cwd (e.g. its chat's uploads). */
   sharedDirs: (session: SessionRecord) => string[];
 }
@@ -57,7 +83,7 @@ interface QueuedTurn {
 
 interface Runtime {
   queue: QueuedTurn[];
-  current?: ClaudeTurn;
+  current?: AgentTurn;
   /** Aborts waiting for a concurrency slot. */
   waitAbort?: AbortController;
   processing: boolean;
@@ -75,11 +101,16 @@ You are running headless as a pocketcrew worker session: the user drives you fro
 - Nobody watches your intermediate output. Only your final message is delivered, so end every turn with a concise, self-contained report: what you did, the outcome, and anything the user must decide or do next. Write it in the language of the request you received.
 - Work autonomously. Do not stop to ask for confirmation on routine steps. If you are genuinely blocked or a decision is the user's to make, end your turn with a clear question.
 - Tool permissions you lack are requested from the user on Telegram; a denial means "don't", so adapt rather than retry the same call.
-- To hand the user a file (screenshot, report, build artifact), call the mcp__pocketcrew__send_file tool.
+- To hand the user a file (screenshot, report, build artifact), call the send_file tool of the pocketcrew MCP server.
+`.trim();
+
+/** Added for Codex workers, whose sandbox blocks the network and writes outside the project. */
+export const CODEX_WORKER_ADDENDUM = `
+- Your commands run in a sandbox. When one fails because of it (no network access, a path that isn't writable), don't give up or report the failure: run it again requesting escalated permissions, with a one-line reason. The request reaches the user on Telegram, who can approve it.
 `.trim();
 
 /**
- * Owns the worker Claude Code sessions: creation, a per-session FIFO of turns,
+ * Owns the worker sessions (Claude Code or Codex): creation, a per-session FIFO of turns,
  * a global concurrency limit, stop/close, and lifecycle events for the UI.
  */
 export class SessionManager extends EventEmitter<SessionEvents> {
@@ -122,9 +153,17 @@ export class SessionManager extends EventEmitter<SessionEvents> {
     name: string;
     cwd: string;
     createDir?: boolean;
+    engine?: Engine;
     model?: string;
     permissionMode?: PermissionMode;
   }): SessionRecord {
+    const engine = input.engine ?? this.d.config.workerEngine;
+    if (!this.d.engines.has(engine)) {
+      const bin = engine === "codex" ? "CODEX_BIN" : "CLAUDE_BIN";
+      throw new SessionError(
+        `${ENGINE_LABEL[engine]} isn't available on this machine (install it, or set ${bin}, and restart pocketcrew).`,
+      );
+    }
     const cwd = this.d.workspace.ensureDir(input.cwd, input.createDir ?? false);
     const now = Date.now();
     const rec: SessionRecord = {
@@ -132,10 +171,11 @@ export class SessionManager extends EventEmitter<SessionEvents> {
       name: input.name.trim().slice(0, 60) || "session",
       chatId: input.chatId,
       cwd,
+      engine,
       claudeSessionId: randomUUID(),
       started: false,
       status: "idle",
-      model: input.model || this.d.config.workerModel,
+      model: input.model || configuredModel(this.d.config, engine, "worker"),
       permissionMode: input.permissionMode ?? this.d.config.workerPermissionMode,
       alwaysAllowedTools: [],
       createdAt: now,
@@ -144,7 +184,7 @@ export class SessionManager extends EventEmitter<SessionEvents> {
       totalCostUsd: 0,
     };
     this.d.store.putSession(rec);
-    this.log.info({ session: rec.id, cwd, name: rec.name }, "session created");
+    this.log.info({ session: rec.id, cwd, name: rec.name, engine }, "session created");
     return rec;
   }
 
@@ -234,6 +274,54 @@ export class SessionManager extends EventEmitter<SessionEvents> {
     return false;
   }
 
+  /**
+   * A worker wants to use a tool that needs permission: allow it if a rule or
+   * the session's mode already covers it, otherwise ask the user on Telegram.
+   */
+  async requestPermission(
+    id: string,
+    toolName: string,
+    input: Record<string, unknown>,
+  ): Promise<PermissionDecision> {
+    const s = this.d.store.getSession(id);
+    if (!s || s.status === "closed") return { allow: false, message: "The session was closed." };
+    if (s.permissionMode === "bypassPermissions") return { allow: true };
+    if (ruleCovers(s.alwaysAllowedTools, toolName, input)) return { allow: true };
+    if (this.isAllowAll(s.id)) return { allow: true };
+
+    const outcome = await this.d.approvals.request({
+      chatId: s.chatId,
+      sessionId: s.id,
+      sessionName: s.name,
+      toolName,
+      input,
+    });
+    switch (outcome) {
+      case "allow":
+        return { allow: true };
+      case "always":
+        this.allowToolForSession(s.id, alwaysRuleFor(toolName, input));
+        return { allow: true };
+      case "window":
+        this.allowAllFor(s.id, ALLOW_WINDOW_MS);
+        // Parallel requests from the same session are covered too.
+        this.d.approvals.settleSession(s.id, "window");
+        return { allow: true };
+      case "deny":
+        return {
+          allow: false,
+          message: "The user denied this action. Do not retry it; adapt or ask the user.",
+        };
+      case "timeout":
+        return {
+          allow: false,
+          message: "The user did not answer the permission request in time; treat it as denied.",
+        };
+      default:
+        return { allow: false, message: "The permission request was cancelled." };
+    }
+  }
+
   allowToolForSession(id: string, tool: string): void {
     const s = this.d.store.getSession(id);
     if (!s || s.alwaysAllowedTools.includes(tool)) return;
@@ -274,7 +362,7 @@ export class SessionManager extends EventEmitter<SessionEvents> {
     let session = this.d.store.getSession(id);
     if (!session || session.status === "closed") return;
 
-    // Wait for a global slot so we never run more than N Claude processes at once.
+    // Wait for a global slot so we never run more than N agent processes at once.
     let release: (() => void) | undefined;
     if (this.slots.inUse >= this.d.config.maxConcurrentTurns) {
       session = this.d.store.updateSession(id, { status: "queued" });
@@ -290,7 +378,7 @@ export class SessionManager extends EventEmitter<SessionEvents> {
       this.emit(
         "turnEnd",
         session,
-        turnFailure("aborted", "Stopped before it started"),
+        failedTurn("aborted", "Stopped before it started"),
         item.prompt,
         item.origin,
       );
@@ -316,7 +404,7 @@ export class SessionManager extends EventEmitter<SessionEvents> {
       this.emit(
         "turnEnd",
         session,
-        turnFailure("crashed", `Internal error: ${String(err)}`),
+        failedTurn("crashed", `Internal error: ${String(err)}`),
         item.prompt,
         item.origin,
       );
@@ -339,7 +427,11 @@ export class SessionManager extends EventEmitter<SessionEvents> {
       if (isMissingConversation(result)) {
         // The transcript is gone (e.g. ~/.claude cleaned up): start a fresh conversation.
         this.log.warn({ session: id }, "conversation missing, starting a fresh one");
-        session = this.d.store.updateSession(id, { claudeSessionId: randomUUID(), started: false });
+        session = this.d.store.updateSession(id, {
+          claudeSessionId: randomUUID(),
+          codexThreadId: undefined,
+          started: false,
+        });
         result = await this.execTurn(
           session,
           r,
@@ -370,9 +462,41 @@ export class SessionManager extends EventEmitter<SessionEvents> {
   }
 
   private async execTurn(session: SessionRecord, r: Runtime, prompt: string): Promise<TurnResult> {
-    const { config } = this.d;
     let started = session.started;
-    const turn = new ClaudeTurn({
+    const onActivity = (a: Activity) => {
+      if (a.kind === "init" && !started) {
+        started = true;
+        this.d.store.updateSession(session.id, {
+          started: true,
+          ...(engineOf(session) === "codex" ? { codexThreadId: a.sessionId } : {}),
+        });
+      }
+      if (a.kind === "tool") {
+        r.recentActivity.push(a.isSubagent ? `  ↳ ${a.summary}` : a.summary);
+        if (r.recentActivity.length > MAX_RECENT_ACTIVITY) r.recentActivity.shift();
+      }
+      const fresh = this.d.store.getSession(session.id);
+      if (fresh) this.emit("activity", fresh, a);
+    };
+    const turn =
+      engineOf(session) === "codex"
+        ? this.codexTurn(session, prompt, onActivity)
+        : this.claudeTurn(session, prompt, onActivity);
+    r.current = turn;
+    try {
+      return await turn.done;
+    } finally {
+      r.current = undefined;
+    }
+  }
+
+  private claudeTurn(
+    session: SessionRecord,
+    prompt: string,
+    onActivity: (a: Activity) => void,
+  ): AgentTurn {
+    const { config } = this.d;
+    return new ClaudeTurn({
       bin: config.claudeBin,
       cwd: session.cwd,
       prompt,
@@ -389,24 +513,32 @@ export class SessionManager extends EventEmitter<SessionEvents> {
       timeoutMs: config.turnTimeoutMs,
       env: this.d.childEnv,
       logger: this.log.child({ session: session.id }),
-      onActivity: (a) => {
-        if (a.kind === "init" && !started) {
-          started = true;
-          this.d.store.updateSession(session.id, { started: true });
-        }
-        if (a.kind === "tool") {
-          r.recentActivity.push(a.isSubagent ? `  ↳ ${a.summary}` : a.summary);
-          if (r.recentActivity.length > MAX_RECENT_ACTIVITY) r.recentActivity.shift();
-        }
-        const fresh = this.d.store.getSession(session.id);
-        if (fresh) this.emit("activity", fresh, a);
-      },
+      onActivity,
     });
-    r.current = turn;
-    try {
-      return await turn.done;
-    } finally {
-      r.current = undefined;
-    }
+  }
+
+  private codexTurn(
+    session: SessionRecord,
+    prompt: string,
+    onActivity: (a: Activity) => void,
+  ): AgentTurn {
+    const { config } = this.d;
+    const ep = this.d.workerMcpEndpoint(session.id);
+    return new CodexTurn({
+      bin: config.codexBin,
+      cwd: session.cwd,
+      prompt,
+      threadId: session.started ? session.codexThreadId : undefined,
+      model: session.model,
+      ...codexPolicy(session.permissionMode),
+      developerInstructions: `${WORKER_SYSTEM_PROMPT}\n${CODEX_WORKER_ADDENDUM}`,
+      mcp: { url: ep.url, token: ep.token },
+      timeoutMs: config.turnTimeoutMs,
+      env: this.d.childEnv,
+      logger: this.log.child({ session: session.id }),
+      onActivity,
+      onApproval: async ({ toolName, input }) =>
+        (await this.requestPermission(session.id, toolName, input)).allow,
+    });
   }
 }

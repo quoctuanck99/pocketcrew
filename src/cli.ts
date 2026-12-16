@@ -11,7 +11,7 @@ import { findConfigFile } from "./paths.js";
 import { configExitCode, ServiceError, serviceCommand } from "./service.js";
 import { VERSION } from "./version.js";
 
-const USAGE = `pocketcrew ${VERSION} — a crew of Claude Code sessions on your machine, run from Telegram
+const USAGE = `pocketcrew ${VERSION} — a crew of Claude Code and Codex sessions on your machine, run from Telegram
 
 Usage:
   pocketcrew init                 interactive setup (writes ~/.pocketcrew/config.env)

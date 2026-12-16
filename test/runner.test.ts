@@ -2,13 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { Activity } from "../src/claude/events.js";
-import {
-  buildArgs,
-  ClaudeTurn,
-  type ClaudeTurnOptions,
-  isMissingConversation,
-} from "../src/claude/runner.js";
+import { type Activity, isMissingConversation } from "../src/agents/types.js";
+import { buildArgs, ClaudeTurn, type ClaudeTurnOptions } from "../src/claude/runner.js";
 import { FAKE_CLAUDE, silentLogger, tempDir, waitFor } from "./helpers.js";
 
 function turn(prompt: string, extra: Partial<ClaudeTurnOptions> = {}) {
@@ -136,8 +131,7 @@ describe("ClaudeTurn", () => {
     const r = await turn("missing", { resume: true }).t.done;
     expect(r.initialized).toBe(false);
     expect(isMissingConversation(r)).toBe(true);
-    expect(isMissingConversation({ ...r, subtype: "aborted" })).toBe(false);
-    expect(isMissingConversation({ ...r, initialized: true })).toBe(false);
+    expect(isMissingConversation(await turn("crash", { resume: true }).t.done)).toBe(false);
     const ok = await turn("hello").t.done;
     expect(ok.initialized).toBe(true);
   });

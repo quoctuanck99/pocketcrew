@@ -2,6 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { ENGINES, type Engine } from "./agents/types.js";
 
 export const PERMISSION_MODES = [
   "default",
@@ -18,9 +19,18 @@ export interface Config {
   workspaceRoots: readonly string[];
   dataDir: string;
   claudeBin: string;
+  codexBin: string;
+  /** Engine for new worker sessions unless the lead agent or user picks another. */
+  workerEngine: Engine;
+  /** Engine the lead agent itself runs on. */
+  orchestratorEngine: Engine;
   workerPermissionMode: PermissionMode;
+  /** Claude Code models. */
   workerModel: string | undefined;
   orchestratorModel: string | undefined;
+  /** Codex models. */
+  codexWorkerModel: string | undefined;
+  codexOrchestratorModel: string | undefined;
   maxConcurrentTurns: number;
   approvalTimeoutMs: number;
   turnTimeoutMs: number;
@@ -70,12 +80,17 @@ const EnvSchema = z.object({
     .pipe(z.array(z.string()).min(1)),
   POCKETCREW_DATA_DIR: z.preprocess(emptyToUndefined, z.string().default("~/.pocketcrew")),
   CLAUDE_BIN: z.preprocess(emptyToUndefined, z.string().default("claude")),
+  CODEX_BIN: z.preprocess(emptyToUndefined, z.string().default("codex")),
+  POCKETCREW_WORKER_ENGINE: z.preprocess(emptyToUndefined, z.enum(ENGINES).default("claude")),
+  POCKETCREW_ORCHESTRATOR_ENGINE: z.preprocess(emptyToUndefined, z.enum(ENGINES).default("claude")),
   POCKETCREW_PERMISSION_MODE: z.preprocess(
     emptyToUndefined,
     z.enum(PERMISSION_MODES).default("acceptEdits"),
   ),
   POCKETCREW_WORKER_MODEL: z.preprocess(emptyToUndefined, z.string().optional()),
   POCKETCREW_ORCHESTRATOR_MODEL: z.preprocess(emptyToUndefined, z.string().optional()),
+  POCKETCREW_CODEX_WORKER_MODEL: z.preprocess(emptyToUndefined, z.string().optional()),
+  POCKETCREW_CODEX_ORCHESTRATOR_MODEL: z.preprocess(emptyToUndefined, z.string().optional()),
   POCKETCREW_MAX_CONCURRENT: z.preprocess(
     emptyToUndefined,
     z.coerce.number().int().min(1).max(32).default(3),
@@ -127,9 +142,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     workspaceRoots,
     dataDir: path.resolve(expandHome(e.POCKETCREW_DATA_DIR)),
     claudeBin: expandHome(e.CLAUDE_BIN),
+    codexBin: expandHome(e.CODEX_BIN),
+    workerEngine: e.POCKETCREW_WORKER_ENGINE,
+    orchestratorEngine: e.POCKETCREW_ORCHESTRATOR_ENGINE,
     workerPermissionMode: e.POCKETCREW_PERMISSION_MODE,
     workerModel: e.POCKETCREW_WORKER_MODEL,
     orchestratorModel: e.POCKETCREW_ORCHESTRATOR_MODEL,
+    codexWorkerModel: e.POCKETCREW_CODEX_WORKER_MODEL,
+    codexOrchestratorModel: e.POCKETCREW_CODEX_ORCHESTRATOR_MODEL,
     maxConcurrentTurns: e.POCKETCREW_MAX_CONCURRENT,
     approvalTimeoutMs: e.POCKETCREW_APPROVAL_TIMEOUT_SEC * 1000,
     turnTimeoutMs: e.POCKETCREW_TURN_TIMEOUT_MIN * 60_000,
@@ -138,5 +158,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   };
 }
 
-/** Env vars that must never leak into the Claude Code processes we spawn. */
+/** Model for an engine and role, from the config (undefined = the agent's own default). */
+export function configuredModel(
+  config: Config,
+  engine: Engine,
+  role: "worker" | "orchestrator",
+): string | undefined {
+  if (engine === "codex") {
+    return role === "worker" ? config.codexWorkerModel : config.codexOrchestratorModel;
+  }
+  return role === "worker" ? config.workerModel : config.orchestratorModel;
+}
+
+/** Env vars that must never leak into the agent processes we spawn. */
 export const SECRET_ENV_KEYS = ["TELEGRAM_BOT_TOKEN"] as const;

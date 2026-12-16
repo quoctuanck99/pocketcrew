@@ -11,6 +11,12 @@ export const FAKE_CLAUDE = path.join(
   "fake-claude.mjs",
 );
 
+export const FAKE_CODEX = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "fixtures",
+  "fake-codex.mjs",
+);
+
 export const silentLogger = pino({ level: "silent" });
 
 export function tempDir(prefix = "pocketcrew-test-"): { dir: string; cleanup: () => void } {
@@ -25,9 +31,14 @@ export function testConfig(
     telegramToken: "123:test",
     allowedUserIds: new Set([1]),
     claudeBin: FAKE_CLAUDE,
+    codexBin: FAKE_CODEX,
+    workerEngine: "claude",
+    orchestratorEngine: "claude",
     workerPermissionMode: "acceptEdits",
     workerModel: undefined,
     orchestratorModel: undefined,
+    codexWorkerModel: undefined,
+    codexOrchestratorModel: undefined,
     maxConcurrentTurns: 2,
     approvalTimeoutMs: 1000,
     turnTimeoutMs: 10_000,

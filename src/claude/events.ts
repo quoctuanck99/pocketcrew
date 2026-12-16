@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { Activity } from "../agents/types.js";
 
 /**
  * The subset of Claude Code's `--output-format stream-json` messages we rely on.
@@ -35,12 +36,6 @@ export interface ResultMessage {
   terminal_reason?: string;
   api_error_status?: number | null;
 }
-
-/** Normalised activity events surfaced to the rest of the app. */
-export type Activity =
-  | { kind: "init"; sessionId: string; model?: string }
-  | { kind: "text"; text: string }
-  | { kind: "tool"; name: string; summary: string; isSubagent: boolean };
 
 export function parseLine(line: string): StreamMessage | undefined {
   const trimmed = line.trim();

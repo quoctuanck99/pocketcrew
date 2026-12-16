@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface, type Interface } from "node:readline/promises";
 import { Api, GrammyError } from "grammy";
-import { checkClaude } from "./app.js";
+import { ENGINE_LABEL, ENGINES, type Engine } from "./agents/types.js";
+import { checkEngine } from "./app.js";
 import { PERMISSION_MODES } from "./config.js";
 import { DEFAULT_CONFIG_FILE, tilde } from "./paths.js";
 import { installService, ServiceError } from "./service.js";
@@ -103,7 +104,7 @@ async function detectUserId(rl: Interface, token: string, username: string): Pro
 
 async function askWorkspaces(rl: Interface): Promise<string[]> {
   console.log(
-    `\n${bold("3. Workspace")}\nDirectories pocketcrew may start Claude Code sessions in (comma-separated). Keep it to where your projects live.`,
+    `\n${bold("3. Workspace")}\nDirectories pocketcrew may start coding-agent sessions in (comma-separated). Keep it to where your projects live.`,
   );
   const guesses = WORKSPACE_GUESSES.map((d) => path.join(homedir(), d)).filter((d) =>
     existsSync(d),
@@ -121,6 +122,18 @@ async function askWorkspaces(rl: Interface): Promise<string[]> {
   }
 }
 
+/** Which agent runs the lead agent and new sessions (only asked when both are installed). */
+async function askEngine(rl: Interface, found: Engine[]): Promise<Engine> {
+  if (found.length === 1) return found[0]!;
+  console.log(
+    `\n${bold("5. Agent")}\nBoth Claude Code and Codex are installed. Which should run the lead agent and new sessions? You can still ask for the other one per task.`,
+  );
+  for (;;) {
+    const engine = await ask(rl, `Agent (${ENGINES.join(" | ")})`, "claude");
+    if ((ENGINES as readonly string[]).includes(engine)) return engine as Engine;
+  }
+}
+
 async function askPermissionMode(rl: Interface): Promise<string> {
   console.log(
     `\n${bold("4. Permissions")}\n${bold("acceptEdits")} (recommended): file edits inside the project just happen; shell commands, web access and other risky actions ask you on Telegram first.\n${bold("bypassPermissions")}: never ask. Only for a machine you're happy to hand over.`,
@@ -134,11 +147,20 @@ async function askPermissionMode(rl: Interface): Promise<string> {
 export async function runInit(configFile = DEFAULT_CONFIG_FILE): Promise<void> {
   console.log(`${bold("pocketcrew setup")}\nThis writes ${tilde(configFile)}. Ctrl+C to abort.`);
 
-  try {
-    console.log(dim(`Claude Code: ${await checkClaude(process.env.CLAUDE_BIN || "claude")}`));
-  } catch (err) {
+  const found: Engine[] = [];
+  const problems: string[] = [];
+  for (const engine of ENGINES) {
+    const bin = (engine === "codex" ? process.env.CODEX_BIN : process.env.CLAUDE_BIN) || engine;
+    try {
+      console.log(dim(`${ENGINE_LABEL[engine]}: ${await checkEngine(engine, bin)}`));
+      found.push(engine);
+    } catch (err) {
+      problems.push((err as Error).message);
+    }
+  }
+  if (!found.length) {
     console.log(
-      `\n⚠ ${(err as Error).message}\nYou can continue, but pocketcrew won't start until Claude Code works.`,
+      `\n⚠ ${problems.join("\n")}\nYou can continue, but pocketcrew won't start until Claude Code or Codex works.`,
     );
   }
 
@@ -158,6 +180,7 @@ export async function runInit(configFile = DEFAULT_CONFIG_FILE): Promise<void> {
     const userId = await detectUserId(rl, token, username);
     const roots = await askWorkspaces(rl);
     const mode = await askPermissionMode(rl);
+    const engine = await askEngine(rl, found.length ? found : ["claude"]);
 
     const lines = [
       "# pocketcrew configuration (written by `pocketcrew init`).",
@@ -166,6 +189,9 @@ export async function runInit(configFile = DEFAULT_CONFIG_FILE): Promise<void> {
       `TELEGRAM_ALLOWED_USER_IDS=${userId}`,
       `POCKETCREW_WORKSPACE_ROOTS=${roots.join(",")}`,
       `POCKETCREW_PERMISSION_MODE=${mode}`,
+      ...(engine === "claude"
+        ? []
+        : [`POCKETCREW_ORCHESTRATOR_ENGINE=${engine}`, `POCKETCREW_WORKER_ENGINE=${engine}`]),
       "",
     ];
     mkdirSync(path.dirname(configFile), { recursive: true, mode: 0o700 });

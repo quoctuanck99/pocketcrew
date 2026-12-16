@@ -41,6 +41,8 @@ describe("Orchestrator", () => {
       logger: silentLogger,
       childEnv: process.env,
       mcp: () => '{"mcpServers":{}}',
+      mcpEndpoint: () => ({ url: "http://127.0.0.1:9/mcp", token: "t", headers: {} }),
+      engines: new Set(["claude"] as const),
       ui: {
         reply: async (_c, md) => void replies.push(md),
         setBusy: (_c, b) => void busy.push(b),
@@ -91,5 +93,56 @@ describe("Orchestrator", () => {
     const before = store.getChat(7)!.orchestratorSessionId;
     orch.reset(7);
     expect(store.getChat(7)!.orchestratorSessionId).not.toBe(before);
+  });
+});
+
+describe("Orchestrator on Codex", () => {
+  it("runs on Codex, resumes its thread and starts over after /new", async () => {
+    const t = tempDir();
+    const config = testConfig({
+      dataDir: path.join(t.dir, "data"),
+      workspaceRoots: [t.dir],
+      orchestratorEngine: "codex",
+    });
+    const store = new Store(config.dataDir);
+    const replies: string[] = [];
+    const orch = new Orchestrator({
+      config,
+      store,
+      logger: silentLogger,
+      childEnv: process.env,
+      mcp: () => "{}",
+      mcpEndpoint: () => ({
+        url: "http://127.0.0.1:9/mcp/orchestrator/7",
+        token: "t",
+        headers: {},
+      }),
+      engines: new Set(["claude", "codex"] as const),
+      ui: { reply: async (_c, md) => void replies.push(md), setBusy: () => {} },
+    });
+    try {
+      orch.submitUser(7, "hello");
+      await waitFor(() => replies.length === 1);
+      expect(replies[0]).toBe("echo: hello");
+      const thread = await waitFor(() => store.getChat(7)?.orchestratorCodexThreadId);
+
+      orch.submitUser(7, "args");
+      await waitFor(() => replies.length === 2);
+      const out = JSON.parse(replies[1]!);
+      expect(out.settings).toMatchObject({
+        threadId: thread,
+        sandbox: "read-only",
+        approvalPolicy: "never",
+      });
+      expect(out.settings.developerInstructions).toContain("Workers run on Claude Code unless");
+      expect(out.argv).toContain("features.shell_tool=false");
+      expect(out.token).toBe("t");
+
+      orch.reset(7);
+      expect(store.getChat(7)!.orchestratorCodexThreadId).toBeUndefined();
+    } finally {
+      await orch.shutdown();
+      t.cleanup();
+    }
   });
 });

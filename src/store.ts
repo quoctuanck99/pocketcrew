@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { Engine } from "./agents/types.js";
 import type { PermissionMode } from "./config.js";
 
 export type SessionStatus = "idle" | "queued" | "running" | "closed";
@@ -10,8 +11,12 @@ export interface SessionRecord {
   name: string;
   chatId: number;
   cwd: string;
+  /** Agent the session runs on. Absent in sessions created before Codex support: Claude Code. */
+  engine?: Engine;
   /** Claude Code conversation id (UUID) used with --session-id / --resume. */
   claudeSessionId: string;
+  /** Codex thread id, set once the first Codex turn has started the thread. */
+  codexThreadId?: string;
   /** True once the first turn ran, i.e. the conversation exists and must be resumed. */
   started: boolean;
   status: SessionStatus;
@@ -33,6 +38,8 @@ export interface ChatRecord {
   /** Claude Code conversation id of this chat's orchestrator. */
   orchestratorSessionId: string;
   orchestratorStarted: boolean;
+  /** Codex thread of this chat's orchestrator, when it runs on Codex. */
+  orchestratorCodexThreadId?: string;
   /** When set, plain messages go straight to this worker session. */
   attachedSessionId?: string;
 }
@@ -42,6 +49,10 @@ interface StateFile {
   nextSessionNumber: number;
   sessions: Record<string, SessionRecord>;
   chats: Record<string, ChatRecord>;
+}
+
+export function engineOf(s: Pick<SessionRecord, "engine">): Engine {
+  return s.engine ?? "claude";
 }
 
 const EMPTY: StateFile = { version: 1, nextSessionNumber: 1, sessions: {}, chats: {} };

@@ -4,8 +4,8 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { Bot, type Context, GrammyError, HttpError, InlineKeyboard } from "grammy";
+import { ENGINE_LABEL, type Engine, type TurnResult } from "../agents/types.js";
 import type { ApprovalBroker, ApprovalOutcome, ApprovalRequest, ApprovalUi } from "../approvals.js";
-import type { TurnResult } from "../claude/runner.js";
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { Orchestrator } from "../orchestrator.js";
@@ -27,13 +27,13 @@ export function uploadsDirFor(dataDir: string, chatId: number): string {
 const BOT_DOWNLOAD_LIMIT = 20 * 1024 * 1024; // Bot API getFile limit
 const EVENT_RESULT_CHARS = 6000;
 
-const HELP = `<b>pocketcrew</b> — Claude Code on your machine, from Telegram.
+const HELP = `<b>pocketcrew</b> — Claude Code and Codex on your machine, from Telegram.
 
-Just write what you want done. The orchestrator plans it and runs Claude Code sessions in your workspace, reporting back here.
+Just write what you want done. The orchestrator plans it and runs coding-agent sessions in your workspace, reporting back here. Ask for Codex (or Claude Code) by name to pick the agent.
 
 <b>Sessions</b>
 /sessions — list sessions
-/open &lt;dir&gt; [name] — new session in a directory, attached
+/open &lt;dir&gt; [name] [--codex|--claude] — new session in a directory, attached
 /attach &lt;id&gt; — talk to a session directly
 /detach — back to the orchestrator
 /stop [id|all] — interrupt work
@@ -87,7 +87,10 @@ export class TelegramApp {
       .setMyCommands([
         { command: "sessions", description: "List sessions" },
         { command: "status", description: "What's running" },
-        { command: "open", description: "New session in a directory: /open <dir> [name]" },
+        {
+          command: "open",
+          description: "New session in a directory: /open <dir> [name] [--codex|--claude]",
+        },
         { command: "attach", description: "Talk to a session directly: /attach <id>" },
         { command: "detach", description: "Back to the orchestrator" },
         { command: "stop", description: "Interrupt work: /stop [id|all]" },
@@ -400,10 +403,10 @@ export class TelegramApp {
     const attached = this.attachedSession(chatId);
     const lines = [
       `<b>pocketcrew</b> · up ${formatDuration(Date.now() - this.startedAt)}`,
-      `Orchestrator: ${this.d.orchestrator().isBusy(chatId) ? "working" : "idle"}`,
+      `Orchestrator (${ENGINE_LABEL[this.d.config.orchestratorEngine]}): ${this.d.orchestrator().isBusy(chatId) ? "working" : "idle"}`,
       `Sessions: ${sessions.length} open, ${running.length} running, ${queued.length} queued (limit ${this.d.config.maxConcurrentTurns})`,
       attached ? `Attached to: ${escapeHtml(sessionTitle(attached))}` : "Mode: orchestrator",
-      `Worker permission mode: <code>${this.d.config.workerPermissionMode}</code>`,
+      `Workers: ${ENGINE_LABEL[this.d.config.workerEngine]} by default, permission mode <code>${this.d.config.workerPermissionMode}</code>`,
     ];
     for (const s of running) {
       const recent = this.d.manager.recentActivity(s.id).slice(-3);
@@ -416,16 +419,19 @@ export class TelegramApp {
 
   private async cmdOpen(ctx: Context, args: string): Promise<void> {
     const chatId = ctx.chat!.id;
-    const [dir, ...nameParts] = args.trim().split(/\s+/);
-    if (!dir) {
+    const words = args.trim().split(/\s+/).filter(Boolean);
+    const flags = words.filter((w) => /^--(codex|claude)$/.test(w));
+    const [dir, ...nameParts] = words.filter((w) => !flags.includes(w));
+    if (!dir || flags.length > 1) {
       await ctx.reply(
-        "Usage: /open <dir> [name]\nRelative paths are inside your first workspace root.",
+        "Usage: /open <dir> [name] [--codex|--claude]\nRelative paths are inside your first workspace root.",
       );
       return;
     }
     try {
       const name = nameParts.join(" ") || path.basename(dir);
-      const s = this.d.manager.create({ chatId, name, cwd: dir });
+      const engine = flags[0]?.slice(2) as Engine | undefined;
+      const s = this.d.manager.create({ chatId, name, cwd: dir, engine });
       this.ensureChat(chatId);
       this.d.store.updateChat(chatId, { attachedSessionId: s.id });
       await this.messenger.sendHtml(
@@ -623,12 +629,24 @@ function renderApproval(req: ApprovalRequest): string {
   if (req.toolName === "Bash" && str(i.command)) {
     body = `<pre><code class="language-bash">${escapeHtml(truncateText(str(i.command)!, 1500))}</code></pre>`;
     if (str(i.description)) body = `<i>${escapeHtml(str(i.description)!)}</i>\n${body}`;
-  } else if ((req.toolName === "Edit" || req.toolName === "MultiEdit") && str(i.file_path)) {
+  } else if (
+    (req.toolName === "Edit" || req.toolName === "MultiEdit" || req.toolName === "FileChange") &&
+    str(i.file_path)
+  ) {
     const diff =
       str(i.old_string) !== undefined
         ? `- ${truncateText(str(i.old_string)!, 600)}\n+ ${truncateText(str(i.new_string) ?? "", 600)}`
-        : "";
+        : str(i.diff)
+          ? truncateText(str(i.diff)!, 1200)
+          : "";
     body = `<code>${escapeHtml(str(i.file_path)!)}</code>${diff ? `\n<pre>${escapeHtml(diff)}</pre>` : ""}`;
+    if (str(i.description)) body = `<i>${escapeHtml(str(i.description)!)}</i>\n${body}`;
+  } else if (req.toolName === "Network" && str(i.host)) {
+    body = `Network access to <code>${escapeHtml(str(i.host)!)}</code>`;
+    if (str(i.command)) {
+      body += `\n<pre><code class="language-bash">${escapeHtml(truncateText(str(i.command)!, 800))}</code></pre>`;
+    }
+    if (str(i.description)) body = `<i>${escapeHtml(str(i.description)!)}</i>\n${body}`;
   } else if (req.toolName === "Write" && str(i.file_path)) {
     body = `<code>${escapeHtml(str(i.file_path)!)}</code>\n<pre>${escapeHtml(truncateText(str(i.content) ?? "", 800))}</pre>`;
   } else {

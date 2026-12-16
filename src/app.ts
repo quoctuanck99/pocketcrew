@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
+import { ENGINE_LABEL, ENGINES, type Engine } from "./agents/types.js";
 import { ApprovalBroker } from "./approvals.js";
 import { type Config, SECRET_ENV_KEYS } from "./config.js";
 import type { Logger } from "./logger.js";
@@ -11,7 +12,7 @@ import { Store } from "./store.js";
 import { TelegramApp, uploadsDirFor } from "./telegram/bot.js";
 import { Workspace } from "./workspace.js";
 
-/** Environment for spawned Claude Code processes. */
+/** Environment for spawned agent processes (Claude Code, Codex). */
 export function buildChildEnv(
   config: Config,
   env: NodeJS.ProcessEnv = process.env,
@@ -35,16 +36,47 @@ export function buildChildEnv(
   return child;
 }
 
-export async function checkClaude(bin: string): Promise<string> {
+const INSTALL_HINT: Record<Engine, string> = {
+  claude:
+    "Install it (https://claude.com/claude-code), log in once with `claude`, or set CLAUDE_BIN.",
+  codex:
+    "Install it (npm install -g @openai/codex), log in once with `codex login`, or set CODEX_BIN.",
+};
+
+export function engineBin(config: Pick<Config, "claudeBin" | "codexBin">, engine: Engine): string {
+  return engine === "codex" ? config.codexBin : config.claudeBin;
+}
+
+/** `<bin> --version` of an engine's CLI; throws with install hints if it can't run. */
+export async function checkEngine(engine: Engine, bin: string): Promise<string> {
   try {
     const { stdout } = await promisify(execFile)(bin, ["--version"], { timeout: 20_000 });
     return stdout.trim();
   } catch (err) {
     throw new Error(
-      `Could not run Claude Code (${bin} --version): ${(err as Error).message}\n` +
-        "Install it (https://claude.com/claude-code), log in once with `claude`, or set CLAUDE_BIN.",
+      `Could not run ${ENGINE_LABEL[engine]} (${bin} --version): ${(err as Error).message}\n${INSTALL_HINT[engine]}`,
     );
   }
+}
+
+/**
+ * Engines whose CLI runs. The ones the config relies on (the orchestrator's and
+ * the default worker engine) are required; others are optional extras.
+ */
+export async function detectEngines(config: Config, logger: Logger): Promise<Set<Engine>> {
+  const required = new Set<Engine>([config.orchestratorEngine, config.workerEngine]);
+  const found = new Set<Engine>();
+  for (const engine of ENGINES) {
+    try {
+      const version = await checkEngine(engine, engineBin(config, engine));
+      logger.info({ engine, version }, "found agent CLI");
+      found.add(engine);
+    } catch (err) {
+      if (required.has(engine)) throw err;
+      logger.info({ engine }, `${ENGINE_LABEL[engine]} not found; sessions can't use it`);
+    }
+  }
+  return found;
 }
 
 export interface App {
@@ -56,8 +88,15 @@ export async function startApp(
   logger: Logger,
   onFatal: (err: unknown) => void,
 ): Promise<App> {
-  const version = await checkClaude(config.claudeBin);
-  logger.info({ claude: version, roots: config.workspaceRoots }, "starting pocketcrew");
+  const engines = await detectEngines(config, logger);
+  logger.info(
+    {
+      roots: config.workspaceRoots,
+      engines: [...engines],
+      orchestrator: config.orchestratorEngine,
+    },
+    "starting pocketcrew",
+  );
 
   const store = new Store(config.dataDir);
   const workspace = new Workspace(config.workspaceRoots);
@@ -78,7 +117,10 @@ export async function startApp(
     workspace,
     logger,
     childEnv,
+    approvals,
+    engines,
     workerMcp: (sessionId) => mcp!.configFile("worker", sessionId),
+    workerMcpEndpoint: (sessionId) => mcp!.endpoint("worker", sessionId),
     sharedDirs: (s) => [uploadsDirFor(config.dataDir, s.chatId)],
   });
 
@@ -97,7 +139,8 @@ export async function startApp(
     logger,
     manager,
     workspace,
-    approvals,
+    engines,
+    defaultEngine: config.workerEngine,
     files: telegram.fileSender,
     extraFileRoots: [config.dataDir],
     configDir: path.join(config.dataDir, "mcp"),
@@ -110,6 +153,8 @@ export async function startApp(
     logger,
     childEnv,
     mcp: (chatId) => mcp!.configFile("orchestrator", chatId),
+    mcpEndpoint: (chatId) => mcp!.endpoint("orchestrator", chatId),
+    engines,
     ui: telegram.orchestratorUi,
   });
 

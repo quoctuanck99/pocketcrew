@@ -83,7 +83,7 @@ export function renderSystemdUnit(spec: ServiceSpec): string {
     .join(" ");
   return `${HEADER.replace(/^/gm, "# ")}
 [Unit]
-Description=pocketcrew - Claude Code sessions from Telegram
+Description=pocketcrew - coding-agent sessions from Telegram
 Documentation=https://github.com/quoctuanck99/pocketcrew
 After=network-online.target
 Wants=network-online.target
@@ -387,9 +387,9 @@ export function pickBackend(exec: Run = run): Backend {
 
 // ── install ────────────────────────────────────────────────────────────────
 
-/** Variables that configure pocketcrew or Claude Code's auth, which a service won't inherit from your shell. */
+/** Variables that configure pocketcrew or the agents' auth, which a service won't inherit from your shell. */
 const SHELL_ONLY_VARS =
-  /^(TELEGRAM_|POCKETCREW_|ANTHROPIC_|CLAUDE_BIN$|CLAUDE_CODE_(USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|OAUTH_TOKEN)$|AWS_PROFILE$|AWS_REGION$|CLOUD_ML_REGION$|LOG_LEVEL$)/;
+  /^(TELEGRAM_|POCKETCREW_|ANTHROPIC_|CLAUDE_BIN$|CLAUDE_CODE_(USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|OAUTH_TOKEN)$|AWS_PROFILE$|AWS_REGION$|CLOUD_ML_REGION$|CODEX_BIN$|CODEX_HOME$|OPENAI_API_KEY$|OPENAI_BASE_URL$|LOG_LEVEL$)/;
 
 /** Names set in the shell environment that the service won't see because the config file lacks them. */
 export function shellOnlyVars(
@@ -501,8 +501,10 @@ export async function installService(opts: InstallOptions = {}): Promise<boolean
   }
   const fileEnv = parseEnv(readFileSync(envFile, "utf8"));
   let dataDir: string;
+  let config: ReturnType<typeof loadConfig>;
   try {
-    dataDir = loadConfig({ ...fileEnv }).dataDir;
+    config = loadConfig({ ...fileEnv });
+    dataDir = config.dataDir;
   } catch (err) {
     if (err instanceof ConfigError) {
       throw new ServiceError(`${tilde(envFile)} is not valid yet:\n${err.message}`);
@@ -528,11 +530,16 @@ export async function installService(opts: InstallOptions = {}): Promise<boolean
         "  The service doesn't load your shell profile, so add any of these it needs to that file.",
     );
   }
-  const claudeBin = fileEnv.CLAUDE_BIN || "claude";
-  if (!onPath(claudeBin, spec.pathEnv)) {
-    console.log(
-      `⚠ \`${claudeBin}\` isn't on PATH. Set CLAUDE_BIN=/full/path/to/claude in ${tilde(envFile)}.`,
-    );
+  for (const engine of new Set([config.orchestratorEngine, config.workerEngine])) {
+    const [bin, name, varName] =
+      engine === "codex"
+        ? [fileEnv.CODEX_BIN || "codex", "codex", "CODEX_BIN"]
+        : [fileEnv.CLAUDE_BIN || "claude", "claude", "CLAUDE_BIN"];
+    if (!onPath(bin, spec.pathEnv)) {
+      console.log(
+        `⚠ \`${bin}\` isn't on PATH. Set ${varName}=/full/path/to/${name} in ${tilde(envFile)}.`,
+      );
+    }
   }
 
   const foreground = runningPid(dataDir);

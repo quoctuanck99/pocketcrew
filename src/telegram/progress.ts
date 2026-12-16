@@ -1,7 +1,6 @@
 import { InlineKeyboard } from "grammy";
-import type { Activity } from "../claude/events.js";
+import type { Activity, TurnResult } from "../agents/types.js";
 import { oneLine } from "../claude/events.js";
-import type { TurnResult } from "../claude/runner.js";
 import type { Logger } from "../logger.js";
 import type { SessionRecord } from "../store.js";
 import { escapeHtml, formatDuration, truncateText } from "./format.js";
@@ -30,7 +29,9 @@ interface Board {
   editing: Promise<void>;
 }
 
-export const sessionTitle = (s: SessionRecord) => `${s.id} · ${s.name}`;
+/** "s3 · api-fix", with the agent named when it isn't Claude Code. */
+export const sessionTitle = (s: SessionRecord) =>
+  `${s.id} · ${s.name}${s.engine === "codex" ? " · Codex" : ""}`;
 
 /**
  * One live, self-updating Telegram message per running worker turn: what the
