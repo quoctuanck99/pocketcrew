@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-16
+
+- `pocketcrew service install | status | logs | restart | stop | start | uninstall`: run
+  pocketcrew in the background as a systemd (Linux) or launchd (macOS) user service, with a
+  health check on start and readable logs. Replaces the hand-edited files in `deploy/`.
+- `pocketcrew init` offers to install the background service at the end.
+- A rejected bot token or invalid config no longer makes the service restart forever.
+- No more `punycode` deprecation warning on Node 22.
+
 ## [0.1.0] - 2026-12-14
 
 First release.
@@ -18,4 +27,5 @@ First release.
 - Service files for launchd (macOS) and systemd (Linux).
 - Replies follow the language of the user's latest message.
 
+[0.1.1]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.1
 [0.1.0]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.0

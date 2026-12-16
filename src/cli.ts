@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import path from "node:path";
+// Must stay the first import: it has to run before dependencies load.
+import "./warnings.js";
+import { existsSync } from "node:fs";
 import { startApp } from "./app.js";
 import { ConfigError, loadConfig } from "./config.js";
-import { DEFAULT_CONFIG_FILE, runInit } from "./init.js";
+import { runInit } from "./init.js";
+import { acquireLock, LockError } from "./lock.js";
 import { createLogger } from "./logger.js";
+import { findConfigFile } from "./paths.js";
+import { configExitCode, ServiceError, serviceCommand } from "./service.js";
 import { VERSION } from "./version.js";
 
 const USAGE = `pocketcrew ${VERSION} — a crew of Claude Code sessions on your machine, run from Telegram
@@ -13,76 +16,29 @@ const USAGE = `pocketcrew ${VERSION} — a crew of Claude Code sessions on your 
 Usage:
   pocketcrew init                 interactive setup (writes ~/.pocketcrew/config.env)
   pocketcrew [start] [--env-file <path>]
-                                  run the bot
+                                  run the bot in this terminal
+  pocketcrew service <command>    run it in the background: install, status, logs,
+                                  restart, stop, start, uninstall
   pocketcrew --version
 
 Configuration comes from environment variables plus the first env file found:
 --env-file <path>, ./.env, ~/.pocketcrew/config.env. See .env.example for all settings.`;
 
-/** Load the first config file found. Real environment variables take precedence. */
+/** Load the config file. Real environment variables take precedence. */
 function loadEnvFile(argv: string[]): string | undefined {
   const i = argv.indexOf("--env-file");
-  if (i >= 0) {
-    const file = argv[i + 1];
-    if (!file) throw new ConfigError("--env-file needs a path");
-    if (!existsSync(file)) throw new ConfigError(`Env file not found: ${file}`);
-    process.loadEnvFile(file);
-    return file;
-  }
-  for (const file of [".env", DEFAULT_CONFIG_FILE]) {
-    if (existsSync(file)) {
-      process.loadEnvFile(file);
-      return file;
-    }
-  }
-  return undefined;
-}
-
-/** Is `pid` a live pocketcrew process (and not an unrelated process that reused the pid)? */
-function isPocketcrew(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  try {
-    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" });
-    return /pocketcrew|cli\.(js|ts)/.test(cmd);
-  } catch {
-    return true; // can't tell; err on the side of not running twice
-  }
-}
-
-/** Single-instance lock: two pollers on one bot token would fight (HTTP 409). */
-function acquireLock(dataDir: string): () => void {
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const file = path.join(dataDir, "pocketcrew.pid");
-  for (let attempt = 0; ; attempt++) {
-    try {
-      // O_EXCL: atomic against a concurrent start.
-      writeFileSync(file, String(process.pid), { mode: 0o600, flag: "wx" });
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt > 0) throw err;
-      const pid = Number(readFileSync(file, "utf8").trim());
-      if (pid && pid !== process.pid && isPocketcrew(pid)) {
-        throw new ConfigError(`pocketcrew is already running (pid ${pid}, lock ${file})`);
-      }
-      rmSync(file, { force: true }); // stale lock
-    }
-  }
-  return () => {
-    try {
-      if (readFileSync(file, "utf8").trim() === String(process.pid)) rmSync(file);
-    } catch {
-      // ignore
-    }
-  };
+  if (i >= 0 && !argv[i + 1]) throw new ConfigError("--env-file needs a path");
+  const file = findConfigFile(i >= 0 ? argv[i + 1] : undefined);
+  if (!file) return undefined;
+  if (!existsSync(file)) throw new ConfigError(`Env file not found: ${file}`);
+  process.loadEnvFile(file);
+  return file;
 }
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  if (argv.includes("-h") || argv.includes("--help") || argv[0] === "help") {
+  const wantsHelp = argv.includes("-h") || argv.includes("--help");
+  if (argv[0] === "help" || (wantsHelp && argv[0] !== "service")) {
     console.log(USAGE);
     return;
   }
@@ -93,6 +49,16 @@ async function main(): Promise<void> {
   const command = argv[0] && !argv[0].startsWith("-") ? argv[0] : "start";
   if (command === "init") {
     await runInit();
+    return;
+  }
+  if (command === "service") {
+    try {
+      process.exitCode = await serviceCommand(argv.slice(1));
+    } catch (err) {
+      if (!(err instanceof ServiceError)) throw err;
+      console.error(`✗ ${err.message}`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (command !== "start") {
@@ -111,7 +77,7 @@ async function main(): Promise<void> {
         ? `(config read from ${envFile})`
         : "No config file found. Run `pocketcrew init` to create one.";
       console.error(`${err.message}\n\n${hint}\nAll settings are documented in .env.example.`);
-      process.exit(2);
+      process.exit(configExitCode());
     }
     throw err;
   }
@@ -121,8 +87,12 @@ async function main(): Promise<void> {
   try {
     releaseLock = acquireLock(config.dataDir);
   } catch (err) {
-    logger.fatal((err as Error).message);
-    process.exit(2);
+    const hint =
+      err instanceof LockError
+        ? " If it runs as a background service: `pocketcrew service status`, `pocketcrew service stop`."
+        : "";
+    logger.fatal(`${(err as Error).message}.${hint}`);
+    process.exit(configExitCode());
   }
 
   process.on("unhandledRejection", (reason) =>
@@ -166,7 +136,8 @@ async function main(): Promise<void> {
   } catch (err) {
     logger.fatal({ err }, "failed to start");
     releaseLock();
-    process.exit(1);
+    // A rejected bot token won't fix itself: don't let a service restart forever.
+    process.exit((err as { error_code?: number }).error_code === 401 ? configExitCode() : 1);
   }
 }
 

@@ -5,9 +5,8 @@ import { createInterface, type Interface } from "node:readline/promises";
 import { Api, GrammyError } from "grammy";
 import { checkClaude } from "./app.js";
 import { PERMISSION_MODES } from "./config.js";
-
-export const DEFAULT_HOME = path.join(homedir(), ".pocketcrew");
-export const DEFAULT_CONFIG_FILE = path.join(DEFAULT_HOME, "config.env");
+import { DEFAULT_CONFIG_FILE, tilde } from "./paths.js";
+import { installService, ServiceError } from "./service.js";
 
 const WORKSPACE_GUESSES = [
   "code",
@@ -24,7 +23,6 @@ const WORKSPACE_GUESSES = [
 
 const bold = (s: string) => (process.stdout.isTTY ? `\x1b[1m${s}\x1b[0m` : s);
 const dim = (s: string) => (process.stdout.isTTY ? `\x1b[2m${s}\x1b[0m` : s);
-const tilde = (p: string) => (p.startsWith(homedir()) ? `~${p.slice(homedir().length)}` : p);
 const expand = (p: string) =>
   p === "~" || p.startsWith("~/") ? path.join(homedir(), p.slice(1)) : p;
 
@@ -173,8 +171,34 @@ export async function runInit(configFile = DEFAULT_CONFIG_FILE): Promise<void> {
     mkdirSync(path.dirname(configFile), { recursive: true, mode: 0o700 });
     writeFileSync(configFile, lines.join("\n"), { mode: 0o600 });
 
+    console.log(`\n✓ Saved ${tilde(configFile)}`);
+
+    const background =
+      (process.platform === "linux" || process.platform === "darwin") &&
+      (
+        await ask(
+          rl,
+          "\nRun pocketcrew in the background now, and start it automatically with this computer? (y/n)",
+          "y",
+        )
+      )
+        .toLowerCase()
+        .startsWith("y");
+    finished = true;
+    rl.close();
+    if (background) {
+      try {
+        if (await installService({ envFile: configFile })) {
+          console.log(`\nNow message @${username} on Telegram.`);
+          return;
+        }
+      } catch (err) {
+        if (!(err instanceof ServiceError)) throw err;
+        console.log(`\n✗ ${err.message}`);
+      }
+    }
     console.log(
-      `\n✓ Saved ${tilde(configFile)}\n\nStart it with:\n  ${bold("pocketcrew")}\nthen message @${username}. To run it in the background, see the service files in the repository's deploy/ folder.`,
+      `\nStart it in this terminal with:\n  ${bold("pocketcrew")}\nthen message @${username}. To run it in the background later: ${bold("pocketcrew service install")}`,
     );
   } finally {
     finished = true;

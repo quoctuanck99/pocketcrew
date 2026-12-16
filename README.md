@@ -66,19 +66,41 @@ installed and logged in (run `claude` once).
 
 ```sh
 npm install -g pocketcrew
-pocketcrew init     # walks you through creating the bot and picking your workspace
-pocketcrew          # start it, then message your bot
+pocketcrew init     # creates the bot config, then offers to run it in the background
 ```
 
 `pocketcrew init` asks for a bot token (from [@BotFather](https://t.me/BotFather): send
 `/newbot`), detects your Telegram account when you message the bot, and writes
-`~/.pocketcrew/config.env`.
+`~/.pocketcrew/config.env`. Say yes when it offers to run pocketcrew in the background, then
+message your bot.
 
 Try: _"What projects do I have?"_, _"In my-app, find out why `npm test` fails and fix it"_, or
 send a screenshot with _"build this page in the landing project"_.
 
-To keep it running in the background, use the service files in [`deploy/`](deploy/): a
-LaunchAgent for macOS and a systemd user unit for Linux.
+### Running in the background
+
+`pocketcrew service install` runs pocketcrew as a background service of your user (systemd on
+Linux, launchd on macOS; no root needed). It starts with the computer, restarts if it crashes,
+and checks that the bot came up before it returns.
+
+```sh
+pocketcrew service install     # install and start (run it again after moving node)
+pocketcrew service status      # is it running?
+pocketcrew service logs -f     # follow the logs
+pocketcrew service restart     # after editing the config or upgrading pocketcrew
+pocketcrew service stop        # stop it (start: pocketcrew service start)
+pocketcrew service uninstall   # remove the service; your config stays
+```
+
+Good to know:
+
+- The service doesn't read your shell profile. If Claude Code needs environment variables
+  (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_USE_BEDROCK`, …), put them in `~/.pocketcrew/config.env`;
+  `service install` warns about any it finds only in your shell.
+- On Linux it enables "lingering" so the service keeps running while you're logged out and starts
+  at boot. If that needs root, it tells you the one command to run.
+- To upgrade: `npm install -g pocketcrew && pocketcrew service restart`.
+- Prefer a terminal? `pocketcrew` runs it in the foreground (stop the service first).
 
 <details>
 <summary>Run from source</summary>
@@ -87,7 +109,7 @@ LaunchAgent for macOS and a systemd user unit for Linux.
 git clone https://github.com/quoctuanck99/pocketcrew && cd pocketcrew
 pnpm install && pnpm build
 node dist/cli.js init
-node dist/cli.js
+node dist/cli.js                   # or: node dist/cli.js service install
 ```
 
 </details>
