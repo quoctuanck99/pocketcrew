@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-16
 
 - **Codex support.** Worker sessions can run on OpenAI's Codex CLI (`codex app-server`) as well
   as Claude Code: ask the lead agent for Codex, use `/open <dir> --codex`, or make it the default
@@ -52,6 +52,7 @@ First release.
 - Service files for launchd (macOS) and systemd (Linux).
 - Replies follow the language of the user's latest message.
 
+[0.2.0]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.2.0
 [0.1.2]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.2
 [0.1.1]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.1
 [0.1.0]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.0
