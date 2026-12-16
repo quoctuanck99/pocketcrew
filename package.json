@@ -1,6 +1,6 @@
 {
   "name": "pocketcrew",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A crew of Claude Code sessions on your computer, run from Telegram: a lead agent that creates and manages Claude Code sessions for you.",
   "license": "MIT",
   "author": "quoctuanck99 (https://github.com/quoctuanck99)",

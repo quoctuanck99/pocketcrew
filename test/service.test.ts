@@ -6,6 +6,7 @@ import { formatLogLine } from "../src/logfmt.js";
 import {
   installService,
   LaunchdBackend,
+  nodeStartProblem,
   type RunResult,
   renderLaunchdPlist,
   renderSystemdUnit,
@@ -13,6 +14,7 @@ import {
   ServiceError,
   type ServiceSpec,
   SystemdBackend,
+  serviceEnv,
   servicePath,
   shellOnlyVars,
   systemdQuote,
@@ -53,6 +55,40 @@ describe("unit files", () => {
     expect(unit).toContain('Environment="PATH=/opt/node 22/bin:/usr/bin"');
     expect(unit).toContain("RestartPreventExitStatus=2");
     expect(unit).toContain("WantedBy=default.target");
+    expect(unit).not.toContain("LD_LIBRARY_PATH");
+  });
+
+  it("passes the shell's LD_LIBRARY_PATH on to the service", () => {
+    const withLib = { ...spec, libraryPath: "/home/u/.local/lib" };
+    expect(renderSystemdUnit(withLib)).toContain(
+      'Environment="PATH=/opt/node 22/bin:/usr/bin"\nEnvironment="LD_LIBRARY_PATH=/home/u/.local/lib"\nRestart=',
+    );
+    expect(serviceEnv(withLib, "/home/u")).toEqual({
+      HOME: "/home/u",
+      PATH: "/opt/node 22/bin:/usr/bin",
+      LD_LIBRARY_PATH: "/home/u/.local/lib",
+    });
+    expect(serviceEnv(spec, "/home/u")).not.toHaveProperty("LD_LIBRARY_PATH");
+  });
+
+  it("explains why node can't start in the service environment", () => {
+    expect(nodeStartProblem({ code: 0, stderr: "" })).toBeUndefined();
+    const atomic = nodeStartProblem({
+      code: 127,
+      stderr:
+        "/home/u/.local/node/bin/node: error while loading shared libraries: libatomic.so.1: cannot open shared object file: No such file or directory\n",
+    });
+    expect(atomic).toContain("Node needs libatomic.so.1");
+    expect(atomic).toContain("sudo apt install libatomic1");
+    expect(
+      nodeStartProblem({
+        code: 127,
+        stderr: "node: error while loading shared libraries: libfoo.so.2: cannot open",
+      }),
+    ).toContain("provides libfoo.so.2");
+    expect(nodeStartProblem({ code: 1, stderr: "boom\nmore" })).toBe(
+      "Node doesn't start outside your shell: boom",
+    );
   });
 
   it("renders a valid launchd plist with escaped values", () => {

@@ -27,8 +27,12 @@ export interface RunResult {
 }
 export type Run = (cmd: string, args: string[]) => RunResult;
 
-export const run: Run = (cmd, args) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8" });
+export const run = (
+  cmd: string,
+  args: string[],
+  opts: { env?: NodeJS.ProcessEnv } = {},
+): RunResult => {
+  const r = spawnSync(cmd, args, { encoding: "utf8", env: opts.env });
   if (r.error) return { code: 127, stdout: "", stderr: r.error.message };
   return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 };
@@ -39,6 +43,8 @@ export interface ServiceSpec {
   script: string;
   envFile: string;
   pathEnv: string;
+  /** LD_LIBRARY_PATH from the installing shell (Linux), if node needs it to load. */
+  libraryPath?: string;
 }
 
 export interface ServiceState {
@@ -88,7 +94,7 @@ Type=simple
 ExecStart=${exec}
 WorkingDirectory=%h
 Environment=${systemdQuote(`PATH=${spec.pathEnv}`)}
-Restart=on-failure
+${spec.libraryPath ? `Environment=${systemdQuote(`LD_LIBRARY_PATH=${spec.libraryPath}`)}\n` : ""}Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=${EXIT_CONFIG}
 KillMode=mixed
@@ -422,6 +428,28 @@ function onPath(bin: string, pathEnv: string): boolean {
   return pathEnv.split(path.delimiter).some((d) => d && existsSync(path.join(d, bin)));
 }
 
+/** The environment the service process starts with (before it reads its config file). */
+export function serviceEnv(spec: ServiceSpec, home = homedir()): Record<string, string> {
+  const env: Record<string, string> = { HOME: home, PATH: spec.pathEnv };
+  if (spec.libraryPath) env.LD_LIBRARY_PATH = spec.libraryPath;
+  return env;
+}
+
+/** Explain why node can't start in the service's environment, or return undefined if it can. */
+export function nodeStartProblem(r: { code: number; stderr: string }): string | undefined {
+  if (r.code === 0) return undefined;
+  const first = r.stderr.trim().split("\n")[0] || `exit status ${r.code}`;
+  const lib = /loading shared libraries: (\S+?):/.exec(first)?.[1];
+  if (!lib) return `Node doesn't start outside your shell: ${first}`;
+  const hint = lib.startsWith("libatomic")
+    ? "Install it with:  sudo apt install libatomic1   (Fedora: sudo dnf install libatomic)"
+    : `Install the system package that provides ${lib}.`;
+  return (
+    `Node needs ${lib}, which isn't installed system-wide (your shell may find it through a setting the service doesn't get).\n` +
+    `${hint}\nThen run this again.`
+  );
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Wait for the "pocketcrew is running" log line (or a fatal error) from a start at `since`. */
@@ -488,7 +516,10 @@ export async function installService(opts: InstallOptions = {}): Promise<boolean
     script: resolveScript(process.argv[1] ?? ""),
     envFile,
     pathEnv: servicePath(process.env.PATH, node),
+    libraryPath: backend.kind === "systemd" ? process.env.LD_LIBRARY_PATH || undefined : undefined,
   };
+  const problem = nodeStartProblem(run(node, ["-e", ""], { env: serviceEnv(spec) }));
+  if (problem) throw new ServiceError(problem);
 
   const missing = shellOnlyVars(process.env, fileEnv);
   if (missing.length) {

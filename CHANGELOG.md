@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-16
+
+- `pocketcrew service install` on Linux passes your shell's `LD_LIBRARY_PATH` to the service,
+  so a Node.js that finds a library (such as `libatomic.so.1`) only through it now starts.
+- It also checks that Node.js starts in the service's environment before installing, and if
+  a system library is missing it says which one and how to install it
+  (e.g. `sudo apt install libatomic1`), instead of failing with exit status 127.
+
 ## [0.1.1] - 2026-12-16
 
 - `pocketcrew service install | status | logs | restart | stop | start | uninstall`: run
@@ -27,5 +35,6 @@ First release.
 - Service files for launchd (macOS) and systemd (Linux).
 - Replies follow the language of the user's latest message.
 
+[0.1.2]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.2
 [0.1.1]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.1
 [0.1.0]: https://github.com/quoctuanck99/pocketcrew/releases/tag/v0.1.0
